@@ -260,12 +260,30 @@ export async function buildCallGraphFromCursor(
 }
 
 function labelOf(item: CallHierarchyItem): string {
-  // CallHierarchyItem.detail is often the container (class name). Concatenate
-  // so "Foo::bar" reads cleanly in the diagram. Detail is sometimes empty.
-  if (item.detail && !item.name.includes('::')) {
+  // CallHierarchyItem.detail meaning varies by language server:
+  //   - clangd (C++):     detail is the CONTAINER (class name) — we want to prepend it
+  //   - rust-analyzer:    detail is the FULL SIGNATURE — including parameters, return
+  //                       type, and even internal placeholders like "<ra@gennew>".
+  //                       Useless as a label.
+  //   - gopls / TS:       similar to rust-analyzer; signature-ish.
+  //
+  // Heuristic: treat detail as a container ONLY if it looks like a simple
+  // identifier path (no parens, no arrows, no `fn`/`async`/`pub` keywords).
+  // Otherwise just use the name and let the user see the full signature via
+  // hover / go-to-def.
+  if (item.detail && !item.name.includes('::') && looksLikeContainer(item.detail)) {
     return `${item.detail}::${item.name}`;
   }
   return item.name;
+}
+
+function looksLikeContainer(detail: string): boolean {
+  if (detail.length > 60) return false;
+  // Reject anything that looks like a signature
+  if (/[()<>{}[\]]/.test(detail)) return false;
+  if (/->|=>/.test(detail)) return false;
+  if (/\b(fn|async|pub|const|static|let|impl|trait)\b/.test(detail)) return false;
+  return true;
 }
 
 function kindOf(kind: vscode.SymbolKind): GraphNode['kind'] {

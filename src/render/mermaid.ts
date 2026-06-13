@@ -14,19 +14,19 @@ export function renderCallGraphMermaid(g: Graph): string {
   const lines: string[] = [];
   lines.push('flowchart LR');
 
+  // classDef declarations once at the top, applied per-node below
+  lines.push(`  classDef root fill:#3b82f6,stroke:#1e40af,color:#ffffff;`);
+  lines.push(`  classDef external fill:#1c2128,stroke:#484f58,color:#8b949e;`);
+
   for (const node of g.nodes) {
     const id = safeId(node.id);
     const label = sanitizeLabel(node.label);
-    const shape = node.flags?.external ? `(["${label}<br/><i>(external)</i>"])` : `["${label}"]`;
+    // Round shape for external symbols, rectangular for workspace symbols.
+    // External-ness is conveyed by the rounded shape + grey class — no inline HTML.
+    const shape = node.flags?.external ? `(["${label}"])` : `["${label}"]`;
     lines.push(`  ${id}${shape}`);
-    if (node.id === g.rootId) {
-      lines.push(`  classDef root fill:#3b82f6,stroke:#1e40af,color:#ffffff;`);
-      lines.push(`  class ${id} root;`);
-    }
-    if (node.flags?.external) {
-      lines.push(`  classDef external fill:#1c2128,stroke:#484f58,color:#8b949e;`);
-      lines.push(`  class ${id} external;`);
-    }
+    if (node.id === g.rootId) lines.push(`  class ${id} root;`);
+    if (node.flags?.external) lines.push(`  class ${id} external;`);
   }
 
   for (const edge of g.edges) {
@@ -83,10 +83,30 @@ export function clearIdMap(): void {
   counter = 0;
 }
 
-/** Cap label length + strip Mermaid-confusing chars. */
+/**
+ * Strip every Mermaid-hostile character from a label and cap its length.
+ *
+ * Mermaid's flowchart parser is picky inside `["..."]` node labels. The
+ * following characters are unsafe even when quoted because they collide with
+ * edge / shape syntax: `<`, `>`, `(`, `)`, `[`, `]`, `{`, `}`, `->`, `=>`,
+ * backticks. Pipe (`|`) is also reserved for edge labels. Newlines must be
+ * collapsed because Mermaid sees them as statement separators.
+ *
+ * We additionally drop rust-analyzer's internal generic-parameter placeholder
+ * `<ra@gennew>N` which shows up in function `detail` strings.
+ */
 function sanitizeLabel(label: string): string {
-  let s = label.replace(/"/g, "'").replace(/[<>]/g, ' ');
-  if (s.length > 64) s = s.slice(0, 62) + '…';
+  let s = label;
+  // 1. rust-analyzer-specific noise
+  s = s.replace(/<ra@\w+>\d*/g, '');
+  // 2. Collapse arrows so neither `->` nor `=>` appears
+  s = s.replace(/->/g, ' to ').replace(/=>/g, ' to ');
+  // 3. Strip every grouping/punctuation char Mermaid dislikes
+  s = s.replace(/[<>(){}\[\]|"`]/g, ' ');
+  // 4. Collapse whitespace (incl. newlines / tabs) to single spaces
+  s = s.replace(/\s+/g, ' ').trim();
+  // 5. Cap length
+  if (s.length > 60) s = s.slice(0, 58) + '…';
   return s;
 }
 
