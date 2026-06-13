@@ -1,44 +1,54 @@
-// Extension entry point. Registers commands and disposes of them at deactivation.
+// Extension entry point. Wires the LayoutStore (persistent), registers all
+// commands, and disposes of them at deactivation.
 //
-// Activation is implicit: VS Code activates the extension the first time the
-// user runs one of our commands. We deliberately do NOT set startup-side
-// activation events — the extension does no work until the user asks for a
-// diagram.
+// Activation is implicit: VS Code activates the first time the user runs one
+// of our commands. We deliberately do NOT set startup-side activation events
+// — the extension does no work until the user asks for a diagram.
 
 import * as vscode from 'vscode';
 import { showCallGraph } from './commands/showCallGraph.js';
 import { showClassHierarchy } from './commands/showClassHierarchy.js';
 import { showTypeRelations } from './commands/showTypeRelations.js';
 import { diagnoseLsp } from './commands/diagnoseLsp.js';
+import { viewLayoutCache, clearLayoutCache } from './commands/cacheCommands.js';
+import { LayoutStore } from './storage/LayoutStore.js';
 
 export function activate(context: vscode.ExtensionContext): void {
   const extensionUri = context.extensionUri;
+  const layoutStore = new LayoutStore(context.globalState);
 
   context.subscriptions.push(
     vscode.commands.registerCommand(
       'jarbibi.showOutgoingCallGraph',
-      () => showCallGraph(extensionUri, 'outgoing'),
+      () => showCallGraph(extensionUri, layoutStore, 'outgoing'),
     ),
     vscode.commands.registerCommand(
       'jarbibi.showIncomingCallGraph',
-      () => showCallGraph(extensionUri, 'incoming'),
+      () => showCallGraph(extensionUri, layoutStore, 'incoming'),
     ),
     vscode.commands.registerCommand(
       'jarbibi.showClassHierarchy',
-      () => showClassHierarchy(extensionUri),
+      () => showClassHierarchy(extensionUri, layoutStore),
     ),
     vscode.commands.registerCommand(
       'jarbibi.showTypeRelations',
-      () => showTypeRelations(extensionUri),
+      () => showTypeRelations(extensionUri, layoutStore),
     ),
     vscode.commands.registerCommand(
       'jarbibi.diagnoseLsp',
       () => diagnoseLsp(),
     ),
+    vscode.commands.registerCommand(
+      'jarbibi.viewLayoutCache',
+      () => viewLayoutCache(layoutStore),
+    ),
+    vscode.commands.registerCommand(
+      'jarbibi.clearLayoutCache',
+      () => clearLayoutCache(layoutStore),
+    ),
   );
 }
 
 export function deactivate(): void {
-  // Webview panels and their disposables are tracked in DiagramPanel and torn
-  // down via context.subscriptions; nothing extra to do here.
+  // Webview panels' lifetimes are tracked via context.subscriptions; nothing extra to do.
 }

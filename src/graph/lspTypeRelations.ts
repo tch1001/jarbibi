@@ -82,11 +82,14 @@ export async function buildTypeRelationsFromCursor(
   // Step 2: implementations
   // - on a trait: returns impl-block locations whose enclosing item is the implementing type
   // - on a struct/enum: returns impl blocks for the type itself (so we walk *to* the traits)
+  //
+  // The provider can return either Location[] or LocationLink[]. We normalize.
   let impls: vscode.Location[] = [];
   try {
-    impls = (await vscode.commands.executeCommand<vscode.Location[]>(
+    const raw = (await vscode.commands.executeCommand<Array<vscode.Location | vscode.LocationLink>>(
       'vscode.executeImplementationProvider', seed.uri, seed.selectionRange.start,
     )) ?? [];
+    impls = raw.map(normalizeLocation).filter((l): l is vscode.Location => l != null);
   } catch (e) {
     notes.push(`executeImplementationProvider threw: ${String(e)}`);
   }
@@ -161,9 +164,10 @@ export async function buildTypeRelationsFromCursor(
   // listing every char-position reference.
   let refs: vscode.Location[] = [];
   try {
-    refs = (await vscode.commands.executeCommand<vscode.Location[]>(
+    const raw = (await vscode.commands.executeCommand<Array<vscode.Location | vscode.LocationLink>>(
       'vscode.executeReferenceProvider', seed.uri, seed.selectionRange.start,
     )) ?? [];
+    refs = raw.map(normalizeLocation).filter((l): l is vscode.Location => l != null);
   } catch (e) {
     notes.push(`executeReferenceProvider threw: ${String(e)}`);
   }
@@ -253,6 +257,20 @@ const typeKinds = new Set<vscode.SymbolKind>([
 
 function isTraitLike(kind: vscode.SymbolKind): boolean {
   return kind === vscode.SymbolKind.Interface;
+}
+
+/**
+ * VS Code definition/implementation/reference providers may return either
+ * `Location` (with `uri`/`range`) or `LocationLink` (with `targetUri`/`targetRange`).
+ * rust-analyzer for example mixes the two. Normalize to Location; return null
+ * for malformed entries (defensive).
+ */
+function normalizeLocation(item: vscode.Location | vscode.LocationLink): vscode.Location | null {
+  if ('targetUri' in item && item.targetUri) {
+    return new vscode.Location(item.targetUri, item.targetRange ?? item.targetSelectionRange!);
+  }
+  if ('uri' in item && item.uri) return item;
+  return null;
 }
 
 function pushEdge(edges: GraphEdge[], edge: GraphEdge): void {

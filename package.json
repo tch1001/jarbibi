@@ -65,6 +65,16 @@
         "command": "jarbibi.diagnoseLsp",
         "title": "Jarbibi: Diagnose LSP at Cursor (probe call hierarchy + symbols)",
         "category": "Jarbibi"
+      },
+      {
+        "command": "jarbibi.viewLayoutCache",
+        "title": "Jarbibi: View Layout Cache (browse + delete saved diagram layouts)",
+        "category": "Jarbibi"
+      },
+      {
+        "command": "jarbibi.clearLayoutCache",
+        "title": "Jarbibi: Clear Layout Cache (drop all saved diagram layouts)",
+        "category": "Jarbibi"
       }
     ],
     "menus": {

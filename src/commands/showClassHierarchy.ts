@@ -3,8 +3,9 @@
 import * as vscode from 'vscode';
 import { buildTypeHierarchyFromCursor } from '../graph/lspTypeHierarchy.js';
 import { DiagramPanel } from '../webview/DiagramPanel.js';
+import type { LayoutStore } from '../storage/LayoutStore.js';
 
-export async function showClassHierarchy(extensionUri: vscode.Uri): Promise<void> {
+export async function showClassHierarchy(extensionUri: vscode.Uri, layoutStore: LayoutStore): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor) {
     vscode.window.showInformationMessage('Jarbibi: open a source file and place the cursor on a class or interface first.');
@@ -32,5 +33,5 @@ export async function showClassHierarchy(extensionUri: vscode.Uri): Promise<void
     return;
   }
 
-  DiagramPanel.create(extensionUri, graph, 'classHierarchy');
+  DiagramPanel.createOrReveal(extensionUri, graph, { flavor: 'classHierarchy' }, layoutStore);
 }

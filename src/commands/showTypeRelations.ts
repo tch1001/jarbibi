@@ -8,8 +8,9 @@
 import * as vscode from 'vscode';
 import { buildTypeRelationsFromCursor } from '../graph/lspTypeRelations.js';
 import { DiagramPanel } from '../webview/DiagramPanel.js';
+import type { LayoutStore } from '../storage/LayoutStore.js';
 
-export async function showTypeRelations(extensionUri: vscode.Uri): Promise<void> {
+export async function showTypeRelations(extensionUri: vscode.Uri, layoutStore: LayoutStore): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor) {
     vscode.window.showInformationMessage(
@@ -48,5 +49,5 @@ export async function showTypeRelations(extensionUri: vscode.Uri): Promise<void>
     return;
   }
 
-  DiagramPanel.create(extensionUri, graph, 'typeRelations');
+  DiagramPanel.createOrReveal(extensionUri, graph, { flavor: 'typeRelations' }, layoutStore);
 }

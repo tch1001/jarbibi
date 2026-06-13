@@ -3,9 +3,11 @@
 import * as vscode from 'vscode';
 import { buildCallGraphFromCursor } from '../graph/lspCallGraph.js';
 import { DiagramPanel } from '../webview/DiagramPanel.js';
+import type { LayoutStore } from '../storage/LayoutStore.js';
 
 export async function showCallGraph(
   extensionUri: vscode.Uri,
+  layoutStore: LayoutStore,
   direction: 'outgoing' | 'incoming',
 ): Promise<void> {
   const editor = vscode.window.activeTextEditor;
@@ -60,5 +62,5 @@ export async function showCallGraph(
     return;
   }
 
-  DiagramPanel.create(extensionUri, result.graph, 'callGraph');
+  DiagramPanel.createOrReveal(extensionUri, result.graph, { flavor: 'callGraph', direction }, layoutStore);
 }
