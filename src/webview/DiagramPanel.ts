@@ -66,16 +66,29 @@ export class DiagramPanel {
     if (msg.kind === 'reveal' && msg.nodeId) {
       const node = this.graph.nodes.find((n) => n.id === msg.nodeId);
       if (!node) return;
+
+      // Prefer showing a CALL SITE inside this node's body over the node's own
+      // definition. If A calls B and the user clicks A, they want to land on
+      // the line of A that calls B — not on A's signature. The edge's location
+      // is the call-site range provided by the LSP's CallHierarchyOutgoingCall
+      // `fromRanges`. When we have multiple outgoing edges we pick the first
+      // (source order, since LSP servers return calls in declaration order).
+      //
+      // Leaf nodes (no outgoing edges in this graph) and edges where the LSP
+      // server didn't surface a call site fall back to the node's definition.
+      const callSiteEdge = this.graph.edges.find((e) => e.from === msg.nodeId && e.location);
+      const target = callSiteEdge?.location ?? node.location;
+
       try {
-        const doc = await vscode.workspace.openTextDocument(node.location.uri);
+        const doc = await vscode.workspace.openTextDocument(target.uri);
         await vscode.window.showTextDocument(doc, {
           viewColumn: vscode.ViewColumn.One,
-          selection: node.location.range,
+          selection: target.range,
           preview: false,
         });
       } catch (e) {
         vscode.window.showWarningMessage(
-          `Jarbibi: could not open ${node.location.uri.toString()} — ${String(e)}`,
+          `Jarbibi: could not open ${target.uri.toString()} — ${String(e)}`,
         );
       }
     }
