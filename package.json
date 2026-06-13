@@ -1,0 +1,112 @@
+{
+  "name": "jarbibi",
+  "displayName": "Jarbibi: read codebases, don't guess",
+  "description": "Comprehension-first VS Code extension. Generate verifiable class & sequence diagrams from real source. AI narrates, never invents.",
+  "version": "0.0.1",
+  "publisher": "jarbibi",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "local"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "diagram",
+    "uml",
+    "sequence",
+    "class",
+    "call graph",
+    "comprehension",
+    "code reading",
+    "ai"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Jarbibi only reads LSP results — no code execution. Untrusted workspaces will skip the future runtime-trace integration."
+    }
+  },
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "jarbibi.showOutgoingCallGraph",
+        "title": "Jarbibi: Show Outgoing Call Graph from Cursor",
+        "category": "Jarbibi"
+      },
+      {
+        "command": "jarbibi.showIncomingCallGraph",
+        "title": "Jarbibi: Show Incoming Call Graph (who calls this?)",
+        "category": "Jarbibi"
+      },
+      {
+        "command": "jarbibi.showClassHierarchy",
+        "title": "Jarbibi: Show Class Hierarchy from Cursor",
+        "category": "Jarbibi"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "jarbibi.showOutgoingCallGraph",
+          "group": "navigation@9",
+          "when": "editorHasCallHierarchyProvider"
+        },
+        {
+          "command": "jarbibi.showIncomingCallGraph",
+          "group": "navigation@9",
+          "when": "editorHasCallHierarchyProvider"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Jarbibi",
+      "properties": {
+        "jarbibi.callGraph.maxDepth": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "How deep to walk the call hierarchy. Higher = more complete but slower and visually busier."
+        },
+        "jarbibi.callGraph.maxNodes": {
+          "type": "number",
+          "default": 80,
+          "minimum": 10,
+          "maximum": 400,
+          "description": "Hard cap on nodes shown. Beyond this the BFS stops to keep the diagram readable."
+        },
+        "jarbibi.callGraph.includeExternalSymbols": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include callees whose definition is in third-party / vendored code (anything outside the workspace folders)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.config.mjs --production",
+    "watch": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo 'lint pending'"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.20.0",
+    "typescript": "^5.3.0"
+  }
+}
