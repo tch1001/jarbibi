@@ -57,6 +57,11 @@
         "category": "Jarbibi"
       },
       {
+        "command": "jarbibi.showTypeRelations",
+        "title": "Jarbibi: Show Type Relations (Rust-friendly: implementors, supertraits, users)",
+        "category": "Jarbibi"
+      },
+      {
         "command": "jarbibi.diagnoseLsp",
         "title": "Jarbibi: Diagnose LSP at Cursor (probe call hierarchy + symbols)",
         "category": "Jarbibi"
@@ -73,6 +78,11 @@
           "command": "jarbibi.showIncomingCallGraph",
           "group": "navigation@9",
           "when": "editorHasCallHierarchyProvider"
+        },
+        {
+          "command": "jarbibi.showTypeRelations",
+          "group": "navigation@9",
+          "when": "editorHasImplementationProvider || editorHasReferenceProvider"
         }
       ]
     },
@@ -97,11 +107,6 @@
           "type": "boolean",
           "default": false,
           "description": "Include callees whose definition is in third-party / vendored code (anything outside the workspace folders)."
-        },
-        "jarbibi.navigation.peekMode": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show clicked diagram nodes in an inline peek overlay instead of permanently opening the file. Peek does not pollute the editor's back/forward history. Turn off to revert to the classic 'open in editor' behavior."
         }
       }
     }

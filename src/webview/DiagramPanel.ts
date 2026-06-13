@@ -10,7 +10,7 @@
 import * as vscode from 'vscode';
 import type { Graph } from '../graph/types.js';
 import { buildWebviewHtml, nonce } from './html.js';
-import { renderCallGraphMermaid, renderClassHierarchyMermaid, clearIdMap } from '../render/mermaid.js';
+import { renderCallGraphMermaid, renderClassHierarchyMermaid, renderTypeRelationsMermaid, clearIdMap } from '../render/mermaid.js';
 
 export class DiagramPanel {
   static activePanels = new Set<DiagramPanel>();
@@ -22,7 +22,7 @@ export class DiagramPanel {
   static create(
     extensionUri: vscode.Uri,
     graph: Graph,
-    flavor: 'callGraph' | 'classHierarchy',
+    flavor: 'callGraph' | 'classHierarchy' | 'typeRelations',
   ): DiagramPanel {
     const panel = vscode.window.createWebviewPanel(
       'jarbibi.diagram',
@@ -37,15 +37,16 @@ export class DiagramPanel {
     return new DiagramPanel(panel, graph, flavor);
   }
 
-  private constructor(panel: vscode.WebviewPanel, graph: Graph, flavor: 'callGraph' | 'classHierarchy') {
+  private constructor(panel: vscode.WebviewPanel, graph: Graph, flavor: 'callGraph' | 'classHierarchy' | 'typeRelations') {
     this.panel = panel;
     this.graph = graph;
     DiagramPanel.activePanels.add(this);
 
     clearIdMap();
-    const mermaidSrc = flavor === 'callGraph'
-      ? renderCallGraphMermaid(graph)
-      : renderClassHierarchyMermaid(graph);
+    const mermaidSrc =
+      flavor === 'callGraph'      ? renderCallGraphMermaid(graph) :
+      flavor === 'typeRelations'  ? renderTypeRelationsMermaid(graph) :
+                                    renderClassHierarchyMermaid(graph);
 
     this.panel.webview.html = buildWebviewHtml({
       cspSource: this.panel.webview.cspSource,
@@ -65,66 +66,18 @@ export class DiagramPanel {
     if (msg.kind === 'reveal' && msg.nodeId) {
       const node = this.graph.nodes.find((n) => n.id === msg.nodeId);
       if (!node) return;
-
-      const config = vscode.workspace.getConfiguration('jarbibi');
-      const usePeek = config.get<boolean>('navigation.peekMode', true);
-
-      if (usePeek && await this.tryPeek(node.location.uri, node.location.range)) {
-        return;
+      try {
+        const doc = await vscode.workspace.openTextDocument(node.location.uri);
+        await vscode.window.showTextDocument(doc, {
+          viewColumn: vscode.ViewColumn.One,
+          selection: node.location.range,
+          preview: false,
+        });
+      } catch (e) {
+        vscode.window.showWarningMessage(
+          `Jarbibi: could not open ${node.location.uri.toString()} — ${String(e)}`,
+        );
       }
-      // Fallback (or peek disabled): open the file in the editor.
-      await this.openInEditor(node.location.uri, node.location.range);
-    }
-  }
-
-  /**
-   * Show the target as a peek-widget overlay inside the user's active editor.
-   *
-   * Why: VS Code's `showTextDocument` always adds the navigation to the
-   * workbench's back/forward history. There is no public API to suppress this
-   * (microsoft/vscode#19461). The peek widget is an overlay that does NOT
-   * switch editors and does NOT touch the navigation history — exactly what we
-   * want when the user is just inspecting a node, not committing to navigate.
-   *
-   * Returns true on success; false if we couldn't find an anchor editor or the
-   * peek command threw — the caller falls back to a real editor switch.
-   */
-  private async tryPeek(targetUri: vscode.Uri, targetRange: vscode.Range): Promise<boolean> {
-    // Find a "main" editor to anchor the peek widget. Prefer column 1; fall back
-    // to any visible editor that isn't the diagram panel's own column.
-    const anchor =
-      vscode.window.visibleTextEditors.find((e) => e.viewColumn === vscode.ViewColumn.One)
-      ?? vscode.window.visibleTextEditors.find((e) => e.document.uri.scheme !== 'jarbibi')
-      ?? vscode.window.activeTextEditor;
-
-    if (!anchor) return false;
-
-    try {
-      await vscode.commands.executeCommand(
-        'editor.action.peekLocations',
-        anchor.document.uri,
-        anchor.selection.active,
-        [new vscode.Location(targetUri, targetRange)],
-        'peek',
-      );
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private async openInEditor(targetUri: vscode.Uri, targetRange: vscode.Range): Promise<void> {
-    try {
-      const doc = await vscode.workspace.openTextDocument(targetUri);
-      await vscode.window.showTextDocument(doc, {
-        viewColumn: vscode.ViewColumn.One,
-        selection: targetRange,
-        preview: false,
-      });
-    } catch (e) {
-      vscode.window.showWarningMessage(
-        `Jarbibi: could not open ${targetUri.toString()} — ${String(e)}`,
-      );
     }
   }
 

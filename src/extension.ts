@@ -8,6 +8,7 @@
 import * as vscode from 'vscode';
 import { showCallGraph } from './commands/showCallGraph.js';
 import { showClassHierarchy } from './commands/showClassHierarchy.js';
+import { showTypeRelations } from './commands/showTypeRelations.js';
 import { diagnoseLsp } from './commands/diagnoseLsp.js';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -25,6 +26,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(
       'jarbibi.showClassHierarchy',
       () => showClassHierarchy(extensionUri),
+    ),
+    vscode.commands.registerCommand(
+      'jarbibi.showTypeRelations',
+      () => showTypeRelations(extensionUri),
     ),
     vscode.commands.registerCommand(
       'jarbibi.diagnoseLsp',

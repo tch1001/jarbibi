@@ -44,6 +44,55 @@ export function renderCallGraphMermaid(g: Graph): string {
   return lines.join('\n');
 }
 
+/**
+ * Render the type-relations graph used by the "Show Type Relations" command.
+ *
+ * Differs from the plain class-hierarchy renderer because the graph mixes
+ * inheritance edges (implements / inherits) with usage edges (functions that
+ * use a type). We use Mermaid's classDiagram + `<<trait>>` stereotype for
+ * trait nodes; non-class nodes (function callers) render as boxes too,
+ * connected via dashed `..>` "uses" arrows.
+ */
+export function renderTypeRelationsMermaid(g: Graph): string {
+  const lines: string[] = [];
+  lines.push('classDiagram');
+  lines.push('  direction TB');
+
+  for (const node of g.nodes) {
+    const id = safeId(node.id);
+    const label = sanitizeLabel(node.label);
+    lines.push(`  class ${id}["${label}"]`);
+    if (node.flags?.trait) lines.push(`  <<trait>> ${id}`);
+    else if (node.kind === 'interface') lines.push(`  <<interface>> ${id}`);
+    else if (node.flags?.user) lines.push(`  <<uses>> ${id}`);
+    if (node.flags?.external) lines.push(`  ${id} : external`);
+  }
+
+  for (const edge of g.edges) {
+    const from = safeId(edge.from);
+    const to = safeId(edge.to);
+    let arrow: string;
+    switch (edge.kind) {
+      case 'implements':
+      case 'inherits':
+        arrow = '--|>';
+        break;
+      case 'uses':
+        arrow = '..>';
+        break;
+      default:
+        arrow = '-->';
+    }
+    lines.push(`  ${from} ${arrow} ${to}`);
+  }
+
+  for (const node of g.nodes) {
+    lines.push(`  click ${safeId(node.id)} call jarbibiOnNodeClick("${escape(node.id)}")`);
+  }
+
+  return lines.join('\n');
+}
+
 export function renderClassHierarchyMermaid(g: Graph): string {
   const lines: string[] = [];
   lines.push('classDiagram');
