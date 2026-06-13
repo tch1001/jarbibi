@@ -55,6 +55,11 @@
         "command": "jarbibi.showClassHierarchy",
         "title": "Jarbibi: Show Class Hierarchy from Cursor",
         "category": "Jarbibi"
+      },
+      {
+        "command": "jarbibi.diagnoseLsp",
+        "title": "Jarbibi: Diagnose LSP at Cursor (probe call hierarchy + symbols)",
+        "category": "Jarbibi"
       }
     ],
     "menus": {

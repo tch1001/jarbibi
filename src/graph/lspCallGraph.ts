@@ -34,21 +34,114 @@ interface CallHierarchyItem {
 interface OutgoingCall { to: CallHierarchyItem; fromRanges: vscode.Range[]; }
 interface IncomingCall { from: CallHierarchyItem; fromRanges: vscode.Range[]; }
 
+export interface BuildResult {
+  graph: Graph | null;
+  /** Diagnostics for failure modes — lets the command handler give a useful error. */
+  diagnostic?: {
+    reason: 'no-symbol' | 'no-call-hierarchy' | 'empty-result';
+    triedPositions: number;
+    nearestSymbol?: string;
+    languageId: string;
+  };
+}
+
+/**
+ * Resolve a call-hierarchy seed at OR NEAR the cursor.
+ *
+ * Many LSP servers (rust-analyzer, clangd, gopls, …) only return a call-hierarchy
+ * item when the cursor is precisely on the function/method identifier — not in
+ * the body, not on the `fn` keyword, not on whitespace. To make this Just Work
+ * for users, we try several positions in order:
+ *
+ *   1. The exact cursor position
+ *   2. The start of the word at the cursor (so clicking the middle of an
+ *      identifier still resolves)
+ *   3. The selectionRange.start of the nearest enclosing document symbol
+ *      whose kind is callable (function / method / constructor)
+ *
+ * If none yield a seed, returns null with a diagnostic explaining what we tried.
+ */
+async function findCallHierarchySeed(
+  editor: vscode.TextEditor,
+): Promise<{ item: CallHierarchyItem; triedPositions: number; nearestSymbol?: string } | { failure: BuildResult['diagnostic'] }> {
+  const document = editor.document;
+  const tried: vscode.Position[] = [];
+
+  const tryAt = async (pos: vscode.Position): Promise<CallHierarchyItem | null> => {
+    tried.push(pos);
+    const result = await vscode.commands.executeCommand<CallHierarchyItem[]>(
+      'vscode.prepareCallHierarchy', document.uri, pos,
+    );
+    return result && result.length > 0 ? result[0] : null;
+  };
+
+  // Position 1: exact cursor
+  let item = await tryAt(editor.selection.active);
+  if (item) return { item, triedPositions: tried.length };
+
+  // Position 2: start of the word the cursor is in
+  const wordRange = document.getWordRangeAtPosition(editor.selection.active);
+  if (wordRange) {
+    item = await tryAt(wordRange.start);
+    if (item) return { item, triedPositions: tried.length };
+  }
+
+  // Position 3: enclosing callable symbol. The LSP servers we care about return
+  // a tree of DocumentSymbols; we walk to find the deepest one whose range
+  // contains the cursor AND whose kind is function/method/constructor.
+  const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+    'vscode.executeDocumentSymbolProvider', document.uri,
+  );
+
+  let nearestSymbol: string | undefined;
+  if (symbols && symbols.length > 0) {
+    const enclosing = findDeepestCallableEnclosing(symbols, editor.selection.active);
+    if (enclosing) {
+      nearestSymbol = enclosing.name;
+      item = await tryAt(enclosing.selectionRange.start);
+      if (item) return { item, triedPositions: tried.length, nearestSymbol };
+    }
+  }
+
+  return {
+    failure: {
+      reason: nearestSymbol ? 'no-call-hierarchy' : 'no-symbol',
+      triedPositions: tried.length,
+      nearestSymbol,
+      languageId: document.languageId,
+    },
+  };
+}
+
+function findDeepestCallableEnclosing(
+  symbols: vscode.DocumentSymbol[],
+  position: vscode.Position,
+): vscode.DocumentSymbol | null {
+  const callableKinds = new Set<vscode.SymbolKind>([
+    vscode.SymbolKind.Function,
+    vscode.SymbolKind.Method,
+    vscode.SymbolKind.Constructor,
+  ]);
+  let best: vscode.DocumentSymbol | null = null;
+  const walk = (list: vscode.DocumentSymbol[]): void => {
+    for (const s of list) {
+      if (!s.range.contains(position)) continue;
+      if (callableKinds.has(s.kind)) best = s;
+      if (s.children && s.children.length > 0) walk(s.children);
+    }
+  };
+  walk(symbols);
+  return best;
+}
+
 export async function buildCallGraphFromCursor(
   editor: vscode.TextEditor,
   options: CallGraphOptions,
-): Promise<Graph | null> {
-  const position = editor.selection.active;
-  const document = editor.document;
+): Promise<BuildResult> {
+  const seed = await findCallHierarchySeed(editor);
+  if ('failure' in seed) return { graph: null, diagnostic: seed.failure };
 
-  const seeds = await vscode.commands.executeCommand<CallHierarchyItem[]>(
-    'vscode.prepareCallHierarchy', document.uri, position,
-  );
-  if (!seeds || seeds.length === 0) return null;
-
-  // Pick the first; if multiple overloaded items overlap the cursor, we'd
-  // surface a quick-pick later. MVP: just take seeds[0].
-  const root = seeds[0];
+  const root = seed.item;
 
   const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
   const isExternal = (uri: vscode.Uri): boolean => {
@@ -137,18 +230,31 @@ export async function buildCallGraphFromCursor(
     }
   }
 
+  const seedNoteParts: string[] = [];
+  if (seed.triedPositions > 1) {
+    seedNoteParts.push(`Resolved via fallback after ${seed.triedPositions - 1} attempt(s).`);
+  }
+  if (seed.nearestSymbol) {
+    seedNoteParts.push(`Seeded from enclosing symbol "${seed.nearestSymbol}".`);
+  }
+
   return {
-    nodes: Array.from(nodes.values()),
-    edges,
-    rootId: rootNode.id,
-    title: `${options.direction === 'outgoing' ? 'Outgoing' : 'Incoming'} calls — ${rootNode.label}`,
-    meta: {
-      direction: options.direction,
-      depth: options.maxDepth,
-      truncated,
-      notes: truncated
-        ? [`Truncated at ${options.maxNodes} nodes. Raise jarbibi.callGraph.maxNodes for more.`]
-        : [],
+    graph: {
+      nodes: Array.from(nodes.values()),
+      edges,
+      rootId: rootNode.id,
+      title: `${options.direction === 'outgoing' ? 'Outgoing' : 'Incoming'} calls — ${rootNode.label}`,
+      meta: {
+        direction: options.direction,
+        depth: options.maxDepth,
+        truncated,
+        notes: [
+          ...(truncated
+            ? [`Truncated at ${options.maxNodes} nodes. Raise jarbibi.callGraph.maxNodes for more.`]
+            : []),
+          ...seedNoteParts,
+        ],
+      },
     },
   };
 }

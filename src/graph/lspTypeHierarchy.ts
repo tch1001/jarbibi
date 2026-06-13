@@ -28,18 +28,61 @@ interface TypeHierarchyItem {
   detail?: string;
 }
 
+async function findTypeHierarchySeed(
+  editor: vscode.TextEditor,
+): Promise<TypeHierarchyItem | null> {
+  const document = editor.document;
+  const tryAt = async (pos: vscode.Position): Promise<TypeHierarchyItem | null> => {
+    const r = await vscode.commands.executeCommand<TypeHierarchyItem[]>(
+      'vscode.prepareTypeHierarchy', document.uri, pos,
+    );
+    return r && r.length > 0 ? r[0] : null;
+  };
+  let item = await tryAt(editor.selection.active);
+  if (item) return item;
+  const wordRange = document.getWordRangeAtPosition(editor.selection.active);
+  if (wordRange) {
+    item = await tryAt(wordRange.start);
+    if (item) return item;
+  }
+  const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+    'vscode.executeDocumentSymbolProvider', document.uri,
+  );
+  if (symbols && symbols.length > 0) {
+    const enclosing = findDeepestTypeEnclosing(symbols, editor.selection.active);
+    if (enclosing) return tryAt(enclosing.selectionRange.start);
+  }
+  return null;
+}
+
+function findDeepestTypeEnclosing(
+  symbols: vscode.DocumentSymbol[],
+  position: vscode.Position,
+): vscode.DocumentSymbol | null {
+  const typeKinds = new Set<vscode.SymbolKind>([
+    vscode.SymbolKind.Class,
+    vscode.SymbolKind.Interface,
+    vscode.SymbolKind.Struct,
+    vscode.SymbolKind.Enum,
+  ]);
+  let best: vscode.DocumentSymbol | null = null;
+  const walk = (list: vscode.DocumentSymbol[]): void => {
+    for (const s of list) {
+      if (!s.range.contains(position)) continue;
+      if (typeKinds.has(s.kind)) best = s;
+      if (s.children && s.children.length > 0) walk(s.children);
+    }
+  };
+  walk(symbols);
+  return best;
+}
+
 export async function buildTypeHierarchyFromCursor(
   editor: vscode.TextEditor,
   options: TypeHierarchyOptions,
 ): Promise<Graph | null> {
-  const position = editor.selection.active;
-  const document = editor.document;
-
-  const seeds = await vscode.commands.executeCommand<TypeHierarchyItem[]>(
-    'vscode.prepareTypeHierarchy', document.uri, position,
-  );
-  if (!seeds || seeds.length === 0) return null;
-  const root = seeds[0];
+  const root = await findTypeHierarchySeed(editor);
+  if (!root) return null;
 
   const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
   const isExternal = (uri: vscode.Uri): boolean =>

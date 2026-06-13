@@ -19,7 +19,7 @@ export async function showCallGraph(
   const maxNodes = config.get<number>('maxNodes', 80);
   const includeExternalSymbols = config.get<boolean>('includeExternalSymbols', false);
 
-  const graph = await vscode.window.withProgress(
+  const result = await vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Notification,
       title: `Jarbibi: walking ${direction} calls (depth ≤ ${maxDepth})…`,
@@ -30,19 +30,35 @@ export async function showCallGraph(
     }),
   );
 
-  if (!graph) {
+  if (!result.graph) {
+    const d = result.diagnostic;
+    if (d?.reason === 'no-symbol') {
+      vscode.window.showInformationMessage(
+        `Jarbibi: no callable found at or around the cursor in ${d.languageId} file. ` +
+        `Tried ${d.triedPositions} position(s). Place the cursor on a function or method name and try again.`,
+      );
+    } else if (d?.reason === 'no-call-hierarchy') {
+      const hint = d.languageId === 'rust'
+        ? ' For rust-analyzer specifically, make sure indexing is finished — check the bottom status bar. Also, click directly on the function identifier (not the `fn` keyword, not the body).'
+        : '';
+      vscode.window.showInformationMessage(
+        `Jarbibi: found symbol "${d.nearestSymbol}" in ${d.languageId} but the language server returned no call hierarchy.${hint}`,
+      );
+    } else {
+      vscode.window.showInformationMessage(
+        `Jarbibi: no call hierarchy at cursor (${d?.languageId ?? 'unknown'} file).`,
+      );
+    }
+    return;
+  }
+
+  if (result.graph.nodes.length === 1 && result.graph.edges.length === 0) {
     vscode.window.showInformationMessage(
-      `Jarbibi: no call hierarchy at cursor. The language server may not support it for this symbol, or the cursor isn't on a callable.`,
+      `Jarbibi: ${direction} call graph for "${result.graph.nodes[0].label}" is empty — either it has no ${direction} calls in workspace code, ` +
+      `or dynamic dispatch hid them. Try enabling jarbibi.callGraph.includeExternalSymbols to see calls into third-party crates.`,
     );
     return;
   }
 
-  if (graph.nodes.length === 1 && graph.edges.length === 0) {
-    vscode.window.showInformationMessage(
-      `Jarbibi: ${direction} call graph for "${graph.nodes[0].label}" is empty — either it has no ${direction} calls in workspace code, or dynamic dispatch hid them.`,
-    );
-    return;
-  }
-
-  DiagramPanel.create(extensionUri, graph, 'callGraph');
+  DiagramPanel.create(extensionUri, result.graph, 'callGraph');
 }
