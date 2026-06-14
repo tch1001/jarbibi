@@ -15,7 +15,7 @@ export async function showClassHierarchy(extensionUri: vscode.Uri, layoutStore: 
   const config = vscode.workspace.getConfiguration('jarbibi.callGraph');
   const maxDepth = config.get<number>('maxDepth', 3);
   const maxNodes = config.get<number>('maxNodes', 80);
-  const includeExternalSymbols = config.get<boolean>('includeExternalSymbols', false);
+  const includeExternalSymbols = config.get<boolean>('includeExternalSymbols', true);
 
   const graph = await vscode.window.withProgress(
     {

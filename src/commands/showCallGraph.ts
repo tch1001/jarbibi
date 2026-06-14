@@ -19,7 +19,7 @@ export async function showCallGraph(
   const config = vscode.workspace.getConfiguration('jarbibi.callGraph');
   const maxDepth = config.get<number>('maxDepth', 3);
   const maxNodes = config.get<number>('maxNodes', 80);
-  const includeExternalSymbols = config.get<boolean>('includeExternalSymbols', false);
+  const includeExternalSymbols = config.get<boolean>('includeExternalSymbols', true);
 
   const result = await vscode.window.withProgress(
     {

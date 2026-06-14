@@ -21,7 +21,7 @@ export async function showTypeRelations(extensionUri: vscode.Uri, layoutStore: L
 
   const config = vscode.workspace.getConfiguration('jarbibi.callGraph');
   const maxNodes = config.get<number>('maxNodes', 80);
-  const includeExternalSymbols = config.get<boolean>('includeExternalSymbols', false);
+  const includeExternalSymbols = config.get<boolean>('includeExternalSymbols', true);
 
   const graph = await vscode.window.withProgress(
     {

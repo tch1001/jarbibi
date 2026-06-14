@@ -112,10 +112,6 @@ export class DiagramPanel {
       await this.handleReveal(msg.nodeId);
       return;
     }
-    if (msg.kind === 'revealEdge' && msg.edgeId && typeof msg.distToSource === 'number' && typeof msg.distToTarget === 'number') {
-      await this.handleRevealEdge(msg.edgeId, msg.distToSource, msg.distToTarget);
-      return;
-    }
     if (msg.kind === 'previewRequest' && msg.nodeId) {
       const preview = await this.buildPreview(msg.nodeId);
       this.panel.webview.postMessage({ kind: 'previewResponse', nodeId: msg.nodeId, ...preview });
@@ -154,19 +150,6 @@ export class DiagramPanel {
         `Jarbibi: could not open ${target.uri.toString()} — ${String(e)}`,
       );
     }
-  }
-
-  /**
-   * Edge click → navigate to the far end from where the user clicked. If you
-   * tap close to the source end, jump to the target; close to target, jump to
-   * source. Makes traversing a big graph fast: drag-zoom into an edge, click
-   * its far end to follow the call.
-   */
-  private async handleRevealEdge(edgeId: string, distToSource: number, distToTarget: number): Promise<void> {
-    const edge = this.graph.edges.find((_, i) => `e${i}` === edgeId);
-    if (!edge) return;
-    const farNodeId = distToSource < distToTarget ? edge.to : edge.from;
-    await this.handleReveal(farNodeId);
   }
 
   /**

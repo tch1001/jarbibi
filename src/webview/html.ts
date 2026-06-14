@@ -81,7 +81,7 @@ export function buildWebviewHtml(args: WebviewContentArgs): string {
 <body>
 <header>
   <h1>${escapeHtml(args.title)}</h1>
-  <span class="meta">click any node → reveal call site · scroll to zoom · drag background to pan · drag a node to reposition</span>
+  <span class="meta">node click → reveal call site · edge click → pan to opposite end · scroll/zoom · drag bg/node · shift-click or shift-drag → multi-select + group drag</span>
   <span class="actions">
     <button class="btn" id="btn-reset-layout" title="Re-layout the graph using dagre and clear saved positions">Reset layout</button>
     <button class="btn" id="btn-fit" title="Fit graph to viewport">Fit</button>
@@ -113,6 +113,9 @@ ${notesHtml}
     style: stylesheet,
     layout: { name: 'dagre', rankDir: 'LR', nodeSep: 40, rankSep: 90, edgeSep: 20 },
     wheelSensitivity: 0.3,
+    // Multi-select: box-select with shift, additive click with shift/ctrl
+    boxSelectionEnabled: true,
+    selectionType: 'additive',
   });
 
   // Apply saved positions over the dagre output.
@@ -132,28 +135,76 @@ ${notesHtml}
     vscode.postMessage({ kind: 'reveal', nodeId: e.target.id() });
   });
 
-  // Click on an edge → navigate to the FAR end from where the user clicked.
-  // Tapping near the source jumps to the target; near the target jumps to the
-  // source. Extension picks which side wins based on the distances we send.
+  // Edge click → pan the graph view (NOT the editor) to the "mirror point" of
+  // the click on the far side of the edge. Specifically:
+  //   - Let N = the endpoint nearest the click; F = the far endpoint.
+  //   - Let v = click - N  (offset from near node centre to click).
+  //   - Pan camera so the graph position (F - v) is centered on screen.
+  // Because F - v = (1-t)F + tN where t is the parameter of click along the edge,
+  // clicking twice at corresponding spots bounces between the two ends.
   cy.on('tap', 'edge', (e) => {
     const edge = e.target;
-    const clickPos = e.position;
-    const sourcePos = edge.source().position();
-    const targetPos = edge.target().position();
-    const dx1 = clickPos.x - sourcePos.x, dy1 = clickPos.y - sourcePos.y;
-    const dx2 = clickPos.x - targetPos.x, dy2 = clickPos.y - targetPos.y;
-    vscode.postMessage({
-      kind: 'revealEdge',
-      edgeId: edge.id(),
-      distToSource: Math.hypot(dx1, dy1),
-      distToTarget: Math.hypot(dx2, dy2),
+    const click = e.position;
+    const sPos = edge.source().position();
+    const tPos = edge.target().position();
+    const ds = Math.hypot(click.x - sPos.x, click.y - sPos.y);
+    const dt = Math.hypot(click.x - tPos.x, click.y - tPos.y);
+    const near = ds < dt ? sPos : tPos;
+    const far  = ds < dt ? tPos : sPos;
+    const target = { x: far.x - (click.x - near.x), y: far.y - (click.y - near.y) };
+    const w = cy.width(), h = cy.height(), z = cy.zoom();
+    cy.animate({
+      pan: { x: w / 2 - target.x * z, y: h / 2 - target.y * z },
+      duration: 260, easing: 'ease-in-out-cubic',
     });
   });
 
-  // Drag finished → persist position
+  // Multi-node group drag: when more than one node is selected, dragging any
+  // one of them moves the entire selection. Cytoscape doesn't do this natively
+  // — we track each selected node's grab-time position and apply the delta to
+  // its peers as the user drags.
+  let groupDragStart = null;  // Map<nodeId, {x,y}> when a group drag is active
+
+  cy.on('grab', 'node', (e) => {
+    const sel = cy.nodes(':selected');
+    if (sel.length > 1 && sel.contains(e.target)) {
+      groupDragStart = new Map();
+      sel.forEach((n) => groupDragStart.set(n.id(), { ...n.position() }));
+    } else {
+      groupDragStart = null;
+    }
+  });
+
+  cy.on('drag', 'node', (e) => {
+    if (!groupDragStart) return;
+    const dragger = e.target;
+    const start = groupDragStart.get(dragger.id());
+    if (!start) return;
+    const dx = dragger.position().x - start.x;
+    const dy = dragger.position().y - start.y;
+    cy.batch(() => {
+      groupDragStart.forEach((p, id) => {
+        if (id === dragger.id()) return;
+        const n = cy.getElementById(id);
+        if (n && n.length) n.position({ x: p.x + dx, y: p.y + dy });
+      });
+    });
+  });
+
+  // Drag finished → persist position for every moved node.
   cy.on('dragfree', 'node', (e) => {
-    const n = e.target;
-    vscode.postMessage({ kind: 'savePosition', nodeId: n.id(), position: n.position() });
+    if (groupDragStart) {
+      groupDragStart.forEach((_p, id) => {
+        const n = cy.getElementById(id);
+        if (n && n.length) {
+          vscode.postMessage({ kind: 'savePosition', nodeId: id, position: n.position() });
+        }
+      });
+      groupDragStart = null;
+    } else {
+      const n = e.target;
+      vscode.postMessage({ kind: 'savePosition', nodeId: n.id(), position: n.position() });
+    }
   });
 
   // ───────── hover peek tooltip ─────────
