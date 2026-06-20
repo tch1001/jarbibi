@@ -140,8 +140,14 @@ export const CYTOSCAPE_STYLESHEET = `[
       "line-color": "#6e7681",
       "target-arrow-color": "#6e7681",
       "target-arrow-shape": "triangle",
-      "curve-style": "bezier",
+      "curve-style": "straight",
       "arrow-scale": 1.1
+    }
+  },
+  {
+    "selector": "edge.multi",
+    "style": {
+      "curve-style": "bezier"
     }
   },
   {

@@ -54,6 +54,16 @@ export function buildWebviewHtml(args: WebviewContentArgs): string {
   .notes { padding: 4px 14px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--border); }
   #cy { width: 100%; height: calc(100vh - 32px); }
   .err { padding: 14px; color: #f85149; font-family: var(--vscode-editor-font-family, monospace); }
+  /* Selection rect for left-click rubber-band */
+  #select-rect {
+    position: fixed; pointer-events: none;
+    border: 1px solid var(--vscode-focusBorder, #58a6ff);
+    background: rgba(88, 166, 255, 0.15);
+    z-index: 60; display: none;
+  }
+  /* Cursors */
+  body.panning, body.panning #cy { cursor: grabbing !important; }
+  #cy canvas { cursor: default; }
   /* Floating peek-style tooltip on node hover. */
   #peek {
     position: fixed; pointer-events: none; display: none;
@@ -81,7 +91,7 @@ export function buildWebviewHtml(args: WebviewContentArgs): string {
 <body>
 <header>
   <h1>${escapeHtml(args.title)}</h1>
-  <span class="meta">node click → reveal call site · edge click → pan to opposite end · scroll/zoom · drag bg/node · shift-click or shift-drag → multi-select + group drag</span>
+  <span class="meta">L-click node → reveal · L-drag bg → rubber-band select · R-drag → pan · scroll/zoom · edge click → pan to mirror point · shift+L-drag → add to selection · drag any selected node → move group</span>
   <span class="actions">
     <button class="btn" id="btn-reset-layout" title="Re-layout the graph using dagre and clear saved positions">Reset layout</button>
     <button class="btn" id="btn-fit" title="Fit graph to viewport">Fit</button>
@@ -90,6 +100,7 @@ export function buildWebviewHtml(args: WebviewContentArgs): string {
 ${notesHtml}
 <div id="cy"></div>
 <div id="peek" role="tooltip"></div>
+<div id="select-rect"></div>
 
 <script nonce="${args.nonce}" src="https://cdn.jsdelivr.net/npm/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
 <script nonce="${args.nonce}" src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
@@ -113,8 +124,12 @@ ${notesHtml}
     style: stylesheet,
     layout: { name: 'dagre', rankDir: 'LR', nodeSep: 40, rankSep: 90, edgeSep: 20 },
     wheelSensitivity: 0.3,
-    // Multi-select: box-select with shift, additive click with shift/ctrl
-    boxSelectionEnabled: true,
+    // Custom input controls (see handlers below):
+    //   - left-click drag background = rubber-band select
+    //   - right-click drag           = pan (with grabbing cursor)
+    // So we disable Cytoscape's built-in panning to avoid conflicts.
+    userPanningEnabled: false,
+    boxSelectionEnabled: false,
     selectionType: 'additive',
   });
 
@@ -130,9 +145,92 @@ ${notesHtml}
     cy.fit(undefined, 30);
   }
 
-  // Click on a node → reveal in editor (extension picks call site if available).
+  // ───────── input controls ─────────
+  // Single-tap on a node → reveal in editor (extension picks call site).
   cy.on('tap', 'node', (e) => {
+    // Distinguish click-to-reveal from rubber-band end: only reveal if we
+    // are not currently rubber-banding. (rubberBand handles its own cleanup.)
+    if (rubberBand) return;
     vscode.postMessage({ kind: 'reveal', nodeId: e.target.id() });
+  });
+
+  const container = cy.container();
+
+  // Suppress the browser context menu so right-click drag pan works cleanly.
+  container.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // ─── Right-click drag → pan ───
+  let rightPan = null;  // { lastX, lastY }
+  container.addEventListener('mousedown', (e) => {
+    if (e.button !== 2) return;        // only right button
+    rightPan = { lastX: e.clientX, lastY: e.clientY };
+    document.body.classList.add('panning');
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!rightPan) return;
+    const dx = e.clientX - rightPan.lastX;
+    const dy = e.clientY - rightPan.lastY;
+    rightPan.lastX = e.clientX; rightPan.lastY = e.clientY;
+    cy.panBy({ x: dx, y: dy });
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (rightPan && e.button === 2) {
+      rightPan = null;
+      document.body.classList.remove('panning');
+    }
+  });
+
+  // ─── Left-click drag on background → rubber-band selection ───
+  // We use the DOM event for clientX/Y (in page coords) and translate to
+  // Cytoscape model coords via the container's bounding rect.
+  let rubberBand = null;        // { startX, startY, moved }
+  const RUBBER_BAND_THRESHOLD = 4;  // px before we consider it a drag, not a click
+  const selRectEl = document.getElementById('select-rect');
+
+  // tapstart with `e.target === cy` means we hit the background (not a node/edge).
+  cy.on('tapstart', (e) => {
+    if (e.target !== cy) return;                       // hit a node/edge — let other handlers run
+    if (e.originalEvent && e.originalEvent.button !== 0) return;  // only left button
+    rubberBand = {
+      startX: e.originalEvent.clientX,
+      startY: e.originalEvent.clientY,
+      moved: false,
+    };
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!rubberBand) return;
+    const dx = e.clientX - rubberBand.startX;
+    const dy = e.clientY - rubberBand.startY;
+    if (!rubberBand.moved && Math.hypot(dx, dy) < RUBBER_BAND_THRESHOLD) return;
+    rubberBand.moved = true;
+    const x1 = Math.min(rubberBand.startX, e.clientX);
+    const y1 = Math.min(rubberBand.startY, e.clientY);
+    const w  = Math.abs(dx), h = Math.abs(dy);
+    selRectEl.style.display = 'block';
+    selRectEl.style.left = x1 + 'px';
+    selRectEl.style.top = y1 + 'px';
+    selRectEl.style.width = w + 'px';
+    selRectEl.style.height = h + 'px';
+  });
+
+  window.addEventListener('mouseup', (e) => {
+    if (!rubberBand) return;
+    selRectEl.style.display = 'none';
+    if (rubberBand.moved) {
+      const cRect = container.getBoundingClientRect();
+      const x1 = Math.min(rubberBand.startX, e.clientX) - cRect.left;
+      const y1 = Math.min(rubberBand.startY, e.clientY) - cRect.top;
+      const x2 = Math.max(rubberBand.startX, e.clientX) - cRect.left;
+      const y2 = Math.max(rubberBand.startY, e.clientY) - cRect.top;
+      if (!e.shiftKey) cy.elements().unselect();   // shift to add; otherwise replace
+      cy.nodes().forEach((node) => {
+        const rp = node.renderedPosition();
+        if (rp.x >= x1 && rp.x <= x2 && rp.y >= y1 && rp.y <= y2) node.select();
+      });
+    }
+    rubberBand = null;
   });
 
   // Edge click → pan the graph view (NOT the editor) to the "mirror point" of
