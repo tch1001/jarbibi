@@ -188,7 +188,7 @@ ${notesHtml}
   const RUBBER_BAND_THRESHOLD = 4;  // px before we consider it a drag, not a click
   const selRectEl = document.getElementById('select-rect');
 
-  // tapstart with `e.target === cy` means we hit the background (not a node/edge).
+  // tapstart with e.target === cy means we hit the background (not a node/edge).
   cy.on('tapstart', (e) => {
     if (e.target !== cy) return;                       // hit a node/edge — let other handlers run
     if (e.originalEvent && e.originalEvent.button !== 0) return;  // only left button
