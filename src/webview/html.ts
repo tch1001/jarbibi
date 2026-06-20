@@ -91,7 +91,7 @@ export function buildWebviewHtml(args: WebviewContentArgs): string {
 <body>
 <header>
   <h1>${escapeHtml(args.title)}</h1>
-  <span class="meta">L-click node → reveal · L-drag bg → rubber-band select · R-drag → pan · scroll/zoom · edge click → pan to mirror point · shift+L-drag → add to selection · drag any selected node → move group</span>
+  <span class="meta">L-click node → reveal · L-drag bg → select · R-drag → pan · wheel → pan ↕ · shift+wheel → pan ↔ · ⌘/ctrl+wheel → zoom · edge click → pan to mirror</span>
   <span class="actions">
     <button class="btn" id="btn-reset-layout" title="Re-layout the graph using dagre and clear saved positions">Reset layout</button>
     <button class="btn" id="btn-fit" title="Fit graph to viewport">Fit</button>
@@ -123,15 +123,33 @@ ${notesHtml}
     elements: elements,
     style: stylesheet,
     layout: { name: 'dagre', rankDir: 'LR', nodeSep: 40, rankSep: 90, edgeSep: 20 },
-    wheelSensitivity: 0.3,
-    // Custom input controls (see handlers below):
-    //   - left-click drag background = rubber-band select
-    //   - right-click drag           = pan (with grabbing cursor)
-    // So we disable Cytoscape's built-in panning to avoid conflicts.
+    // All input is custom (see handlers below):
+    //   - L-drag background = rubber-band select
+    //   - R-drag            = pan (with grabbing cursor)
+    //   - wheel             = pan vertically
+    //   - shift+wheel       = pan horizontally
+    //   - cmd/ctrl+wheel    = zoom centered on cursor
     userPanningEnabled: false,
+    userZoomingEnabled: false,
     boxSelectionEnabled: false,
     selectionType: 'additive',
   });
+
+  // Settle the viewport BEFORE the user starts interacting. cy.fit() can run
+  // with stale container dimensions if the iframe isn't fully laid out yet,
+  // which manifests as "first edge click pans to the wrong place." Call
+  // resize() to recompute container size, then fit() to set pan+zoom from
+  // current size.
+  function settleViewport() {
+    cy.resize();
+    cy.fit(undefined, 40);
+  }
+  settleViewport();
+  window.addEventListener('load', settleViewport);
+  // ResizeObserver catches panel resize after first paint.
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => cy.resize()).observe(document.getElementById('cy'));
+  }
 
   // Apply saved positions over the dagre output.
   if (hasSaved) {
@@ -159,12 +177,35 @@ ${notesHtml}
   // Suppress the browser context menu so right-click drag pan works cleanly.
   container.addEventListener('contextmenu', (e) => e.preventDefault());
 
+  // ─── Wheel: plain = pan vertical, shift = pan horizontal, cmd/ctrl = zoom at cursor ───
+  container.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.metaKey || e.ctrlKey) {
+      // Cursor-anchored zoom. Zoom factor: 1.1x in, 1/1.1x out, scaled by
+      // wheel intensity. Cytoscape's renderedPosition keeps the cursor over
+      // the same model point as we change zoom.
+      const cRect = container.getBoundingClientRect();
+      const rPos = { x: e.clientX - cRect.left, y: e.clientY - cRect.top };
+      const step = Math.exp(-e.deltaY * 0.0015);   // smooth scaling, capped by exp curve
+      const newZoom = Math.max(0.05, Math.min(8, cy.zoom() * step));
+      cy.zoom({ level: newZoom, renderedPosition: rPos });
+    } else if (e.shiftKey) {
+      // Shift+wheel → horizontal pan. Use deltaY because most mice only have
+      // a vertical wheel; fall back to deltaX when the trackpad provides it.
+      const dx = e.deltaX !== 0 ? e.deltaX : e.deltaY;
+      cy.panBy({ x: -dx, y: 0 });
+    } else {
+      cy.panBy({ x: -e.deltaX, y: -e.deltaY });
+    }
+  }, { passive: false });
+
   // ─── Right-click drag → pan ───
   let rightPan = null;  // { lastX, lastY }
   container.addEventListener('mousedown', (e) => {
     if (e.button !== 2) return;        // only right button
     rightPan = { lastX: e.clientX, lastY: e.clientY };
     document.body.classList.add('panning');
+    hidePeek();
     e.preventDefault();
   });
   window.addEventListener('mousemove', (e) => {
@@ -197,6 +238,7 @@ ${notesHtml}
       startY: e.originalEvent.clientY,
       moved: false,
     };
+    hidePeek();
   });
 
   window.addEventListener('mousemove', (e) => {
@@ -264,6 +306,7 @@ ${notesHtml}
   let groupDragStart = null;  // Map<nodeId, {x,y}> when a group drag is active
 
   cy.on('grab', 'node', (e) => {
+    hidePeek();   // get the tooltip out of the way while the user moves nodes
     const sel = cy.nodes(':selected');
     if (sel.length > 1 && sel.contains(e.target)) {
       groupDragStart = new Map();
@@ -310,6 +353,12 @@ ${notesHtml}
   let hoverTimer = null;
   let currentHoverId = null;
   const previewCache = new Map();   // nodeId → { text, header }
+
+  function hidePeek() {
+    if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+    currentHoverId = null;
+    peek.style.display = 'none';
+  }
 
   function positionPeek(renderedPos) {
     // Place tooltip to the right of the node, falling back to left if out of viewport.
