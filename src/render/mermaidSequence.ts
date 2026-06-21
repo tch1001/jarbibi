@@ -4,13 +4,14 @@
 //   - `participant ID as "Display Name"`
 //   - `A->>B: message text`
 //   - `Note over X: ...`
-//   - `click X call cb()` for per-participant clicks
 //
-// Per-MESSAGE clicks are NOT a native Mermaid feature for sequence diagrams.
-// We work around this by giving each message a numeric prefix ("1: foo()")
-// so users can correlate the message to a sidebar list in the webview, and
-// we wire that sidebar list to per-message reveal. The Mermaid SVG itself
-// still gets per-participant clicks via the standard syntax.
+// Per-element clicks (`click X call fn()`) are NOT supported in
+// sequenceDiagram in Mermaid 11 — that's flowchart-only syntax. Including
+// them produces "Parse error ... Expecting arrow, got NEWLINE" because the
+// parser treats `click` as a participant name and expects a message after.
+//
+// Per-message AND per-participant reveal both happen via the SequencePanel's
+// sidebar list — the Mermaid SVG itself is rendered click-only-for-zoom.
 
 import type { SequenceTrace } from '../graph/sequenceBuilder.js';
 
@@ -37,10 +38,8 @@ export function renderSequenceTraceMermaid(trace: SequenceTrace): MermaidSequenc
     lines.push(`  ${msg.fromParticipantId}->>+${msg.toParticipantId}: ${label}`);
   }
 
-  // Per-participant click bindings → postMessage in the webview shim.
-  for (const p of trace.participants) {
-    lines.push(`  click ${p.id} call jarbibiOnSequenceParticipantClick("${escape(p.id)}")`);
-  }
+  // NOTE: per-participant/message click bindings are not supported in
+  // sequenceDiagram syntax. The sidebar list handles reveal-on-click instead.
 
   return { source: lines.join('\n') };
 }
@@ -75,6 +74,3 @@ function sanitizeMessage(label: string): string {
   return s;
 }
 
-function escape(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-}

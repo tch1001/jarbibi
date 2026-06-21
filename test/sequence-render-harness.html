@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Jarbibi sequence harness</title>
+<style>
+  body { background: #0d1117; color: #e6edf3; font: 13px ui-monospace, monospace; padding: 16px; }
+  #status { font-weight: bold; margin-bottom: 12px; }
+  .pass { color: #3fb950; } .fail { color: #f85149; }
+  pre { background: #161b22; padding: 12px; border: 1px solid #30363d; border-radius: 4px;
+    white-space: pre-wrap; }
+  #rendered { background: #fff; border-radius: 4px; padding: 8px; margin-top: 12px; }
+</style></head>
+<body>
+<div id="status">loading…</div>
+<h3>Mermaid source</h3>
+<pre id="src"></pre>
+<h3>Rendered</h3>
+<div id="rendered"></div>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11.15.0/dist/mermaid.esm.min.mjs';
+mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'loose' });
+
+const cases = [
+  { name: 'single participant, no messages', src: `sequenceDiagram
+  autonumber
+  participant p0 as "MyFn"` },
+  { name: 'two participants, one message', src: `sequenceDiagram
+  autonumber
+  participant p0 as "MyFn"
+  participant p1 as "Helper"
+  p0->>+p1: do_thing()` },
+  { name: 'three participants, depth labels', src: `sequenceDiagram
+  autonumber
+  participant p0 as "Root"
+  participant p1 as "A"
+  participant p2 as "B"
+  p0->>+p1: f1
+  p1->>+p2:   nested f2
+  p1->>+p2:   another nested f3` },
+];
+
+(async () => {
+  const status = document.getElementById('status');
+  const log = [];
+  for (const c of cases) {
+    try {
+      const { svg } = await mermaid.render(`g-${Math.random().toString(36).slice(2)}`, c.src);
+      log.push(`<span class="pass">PASS</span> ${c.name}`);
+      // render the last one for inspection
+      document.getElementById('src').textContent = c.src;
+      document.getElementById('rendered').innerHTML = svg;
+    } catch (e) {
+      log.push(`<span class="fail">FAIL</span> ${c.name}: ${String(e.message ?? e).split('\n')[0]}`);
+    }
+  }
+  status.innerHTML = log.join('<br>');
+})();
+</script>
+</body>
+</html>
