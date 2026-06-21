@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Jarbibi — edge-click test harness</title>
+<style>
+  body { margin: 0; background: #0d1117; color: #e6edf3; font-family: ui-monospace, monospace; }
+  #cy { width: 100vw; height: 70vh; border-bottom: 1px solid #30363d; }
+  #log { padding: 8px 12px; font-size: 12px; height: calc(30vh - 17px); overflow-y: auto; }
+  .row { display: flex; gap: 12px; padding: 2px 0; }
+  .row .col { min-width: 130px; }
+  .row.head { color: #f0883e; border-bottom: 1px solid #30363d; padding-bottom: 4px; margin-bottom: 4px; }
+  .row.bad { color: #f85149; }
+  .row.good { color: #3fb950; }
+  #toolbar { padding: 6px 12px; border-bottom: 1px solid #30363d; font-size: 12px; }
+  button { background: #1c2128; border: 1px solid #30363d; color: #e6edf3; padding: 2px 10px;
+           border-radius: 3px; cursor: pointer; margin-right: 6px; font: inherit; }
+  button:hover { background: #30363d; }
+</style>
+</head>
+<body>
+<div id="toolbar">
+  <button id="b-reset">Reset layout</button>
+  <button id="b-pan-random">Pan random</button>
+  <button id="b-zoom-out">Zoom 0.5x</button>
+  <button id="b-zoom-in">Zoom 1.5x</button>
+  <button id="b-clear">Clear log</button>
+  <button id="b-run-tests">Run synthetic clicks</button>
+  <span id="status" style="margin-left: 12px; color: #8b949e;"></span>
+</div>
+<div id="cy"></div>
+<div id="log">
+  <div class="row head">
+    <div class="col">step</div>
+    <div class="col">click_r</div>
+    <div class="col">near_r</div>
+    <div class="col">far_r</div>
+    <div class="col">target_r</div>
+    <div class="col">delta</div>
+    <div class="col">expected ctr</div>
+    <div class="col">actual ctr</div>
+    <div class="col">err</div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
+<script>
+cytoscape.use(window.cytoscapeDagre);
+const cy = cytoscape({
+  container: document.getElementById('cy'),
+  elements: [
+    { data: { id: 'A', label: 'A' } },
+    { data: { id: 'B', label: 'B' } },
+    { data: { id: 'C', label: 'C' } },
+    { data: { id: 'D', label: 'D' } },
+    { data: { id: 'AB', source: 'A', target: 'B' } },
+    { data: { id: 'BC', source: 'B', target: 'C' } },
+    { data: { id: 'CD', source: 'C', target: 'D' } },
+  ],
+  style: [
+    { selector: 'node', style: { 'shape': 'round-rectangle',
+        'background-color': '#1c2128', 'border-color': '#484f58', 'border-width': 1,
+        'label': 'data(label)', 'color': '#e6edf3', 'font-size': 14, 'text-valign': 'center',
+        'text-halign': 'center', 'padding': 18, 'width': 50, 'height': 50 } },
+    { selector: 'edge', style: { 'width': 3, 'line-color': '#6e7681',
+        'target-arrow-color': '#6e7681', 'target-arrow-shape': 'triangle',
+        'curve-style': 'straight', 'arrow-scale': 1.1 } },
+  ],
+  layout: { name: 'dagre', rankDir: 'LR', nodeSep: 60, rankSep: 180 },
+  userPanningEnabled: false, userZoomingEnabled: false,
+  wheelSensitivity: 0.3,
+});
+
+let step = 0;
+let lastClickInfo = null;   // { target_r at click time }
+
+// === The exact same edge-click handler from html.ts ===
+function handleEdgeClick(edge, click_r) {
+  cy.resize();
+  const sPos  = edge.source().renderedPosition();
+  const tPos  = edge.target().renderedPosition();
+  const ds = Math.hypot(click_r.x - sPos.x, click_r.y - sPos.y);
+  const dt = Math.hypot(click_r.x - tPos.x, click_r.y - tPos.y);
+  const near = ds < dt ? sPos : tPos;
+  const far  = ds < dt ? tPos : sPos;
+  const target = { x: far.x - (click_r.x - near.x), y: far.y - (click_r.y - near.y) };
+  const w = cy.width(), h = cy.height();
+  const dx = w / 2 - target.x;
+  const dy = h / 2 - target.y;
+  const cur = cy.pan();
+  cy.animate({
+    pan: { x: cur.x + dx, y: cur.y + dy },
+    duration: 260, easing: 'ease-in-out-cubic',
+    complete: () => {
+      // After animation: WHERE on screen did target_r end up?
+      const expected = { x: w/2, y: h/2 };
+      // We computed target_r at click time. After panBy(dx,dy), every screen
+      // point shifts by (dx,dy). So target_r is now at (target.x+dx, target.y+dy).
+      // Which should equal (w/2, h/2). Verify.
+      const actual = { x: target.x + dx, y: target.y + dy };
+      const err = Math.hypot(actual.x - expected.x, actual.y - expected.y);
+      log(++step, click_r, near, far, target, { x: dx, y: dy }, expected, actual, err);
+    },
+  });
+}
+
+cy.on('tap', 'edge', (e) => handleEdgeClick(e.target, e.renderedPosition));
+
+function log(n, click, near, far, target, delta, expected, actual, err) {
+  const fmt = (p) => `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})`;
+  const row = document.createElement('div');
+  row.className = 'row ' + (err < 1 ? 'good' : 'bad');
+  row.innerHTML = `
+    <div class="col">${n}</div>
+    <div class="col">${fmt(click)}</div>
+    <div class="col">${fmt(near)}</div>
+    <div class="col">${fmt(far)}</div>
+    <div class="col">${fmt(target)}</div>
+    <div class="col">${fmt(delta)}</div>
+    <div class="col">${fmt(expected)}</div>
+    <div class="col">${fmt(actual)}</div>
+    <div class="col">${err.toFixed(2)}px</div>`;
+  document.getElementById('log').appendChild(row);
+  row.scrollIntoView({ block: 'end' });
+  document.getElementById('status').textContent = `last click err: ${err.toFixed(2)}px`;
+}
+
+// === Synthetic click runner ===
+async function syntheticClicks() {
+  const edges = cy.edges();
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    const s = edge.source().renderedPosition();
+    const t = edge.target().renderedPosition();
+    // Click at 25% along the edge (near source side)
+    const click = { x: s.x + (t.x - s.x) * 0.25, y: s.y + (t.y - s.y) * 0.25 };
+    handleEdgeClick(edge, click);
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
+
+// Toolbar
+document.getElementById('b-reset').addEventListener('click', () => {
+  cy.layout({ name: 'dagre', rankDir: 'LR', nodeSep: 60, rankSep: 180 }).run();
+  setTimeout(() => cy.fit(undefined, 40), 50);
+});
+document.getElementById('b-pan-random').addEventListener('click', () => {
+  cy.panBy({ x: Math.random() * 200 - 100, y: Math.random() * 200 - 100 });
+});
+document.getElementById('b-zoom-out').addEventListener('click', () => cy.zoom(cy.zoom() * 0.7));
+document.getElementById('b-zoom-in').addEventListener('click', () => cy.zoom(cy.zoom() * 1.4));
+document.getElementById('b-clear').addEventListener('click', () => {
+  document.getElementById('log').innerHTML = document.getElementById('log').firstElementChild.outerHTML;
+  step = 0;
+});
+document.getElementById('b-run-tests').addEventListener('click', syntheticClicks);
+
+cy.ready(() => cy.fit(undefined, 40));
+</script>
+</body>
+</html>

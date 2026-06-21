@@ -86,19 +86,38 @@ export function buildWebviewHtml(args: WebviewContentArgs): string {
     white-space: pre; overflow-x: auto;
   }
   #peek .loading { padding: 8px 10px; color: var(--muted); font-style: italic; }
+  /* Click-debug overlay (toggled via "Debug" button). */
+  #debug-marker, #debug-target {
+    position: absolute; pointer-events: none; width: 18px; height: 18px;
+    border-radius: 50%; z-index: 200; display: none;
+    transform: translate(-50%, -50%);
+  }
+  #debug-marker { background: rgba(248, 81, 73, 0.65); border: 2px solid #f85149; }
+  #debug-target { background: rgba(63, 185, 80, 0.50); border: 2px solid #3fb950; }
+  #debug-stats {
+    position: fixed; bottom: 8px; left: 8px; z-index: 200;
+    background: var(--bg); border: 1px solid var(--border); padding: 6px 10px;
+    border-radius: 4px; font-family: ui-monospace, monospace; font-size: 11px;
+    display: none; max-width: 60vw; line-height: 1.45;
+  }
+  .btn.dbg-on { color: #f0883e; border-color: #f0883e; }
 </style>
 </head>
 <body>
 <header>
   <h1>${escapeHtml(args.title)}</h1>
-  <span class="meta">L-click node → reveal · L-drag bg → select · R-drag → pan · wheel → pan ↕ · shift+wheel → pan ↔ · ⌘/ctrl+wheel → zoom · edge click → pan to mirror</span>
+  <span class="meta">L-click node → reveal · shift+L-drag bg → select · R-drag → pan · wheel → pan ↕ · shift+wheel → pan ↔ · ⌘/ctrl+wheel → zoom · edge click → pan to mirror</span>
   <span class="actions">
     <button class="btn" id="btn-reset-layout" title="Re-layout the graph using dagre and clear saved positions">Reset layout</button>
     <button class="btn" id="btn-fit" title="Fit graph to viewport">Fit</button>
+    <button class="btn" id="btn-debug" title="Show click math overlay">Debug</button>
   </span>
 </header>
 ${notesHtml}
 <div id="cy"></div>
+<div id="debug-marker"></div>
+<div id="debug-target"></div>
+<div id="debug-stats"></div>
 <div id="peek" role="tooltip"></div>
 <div id="select-rect"></div>
 
@@ -169,6 +188,12 @@ ${notesHtml}
     // Distinguish click-to-reveal from rubber-band end: only reveal if we
     // are not currently rubber-banding. (rubberBand handles its own cleanup.)
     if (rubberBand) return;
+    // Cytoscape's default tap-to-select would accumulate a multi-selection
+    // when selectionType is 'additive'. Plain clicks should NOT select.
+    // Only shift+click (which we handle below) or rubber-band should select.
+    if (!e.originalEvent || !e.originalEvent.shiftKey) {
+      e.target.unselect();
+    }
     vscode.postMessage({ kind: 'reveal', nodeId: e.target.id() });
   });
 
@@ -233,6 +258,10 @@ ${notesHtml}
   cy.on('tapstart', (e) => {
     if (e.target !== cy) return;                       // hit a node/edge — let other handlers run
     if (e.originalEvent && e.originalEvent.button !== 0) return;  // only left button
+    // Plain background click does nothing. Rubber-band ONLY starts when shift
+    // is held. This matches macOS/Linux conventions and prevents accidental
+    // multi-select when the user is just trying to click around.
+    if (!e.originalEvent || !e.originalEvent.shiftKey) return;
     rubberBand = {
       startX: e.originalEvent.clientX,
       startY: e.originalEvent.clientY,
@@ -266,7 +295,7 @@ ${notesHtml}
       const y1 = Math.min(rubberBand.startY, e.clientY) - cRect.top;
       const x2 = Math.max(rubberBand.startX, e.clientX) - cRect.left;
       const y2 = Math.max(rubberBand.startY, e.clientY) - cRect.top;
-      if (!e.shiftKey) cy.elements().unselect();   // shift to add; otherwise replace
+      // Rubber-band always EXTENDS the selection (since shift was required to start).
       cy.nodes().forEach((node) => {
         const rp = node.renderedPosition();
         if (rp.x >= x1 && rp.x <= x2 && rp.y >= y1 && rp.y <= y2) node.select();
@@ -288,10 +317,24 @@ ${notesHtml}
   // by (dx, dy) shifts everything by (dx, dy) in screen coords:
   //   dx = w/2 - target_r.x,  dy = h/2 - target_r.y
   // Then animate cy.pan() by that delta. No zoom term, no model<->screen math.
+  // Debug overlay state
+  let DEBUG = false;
+  const dbgMarker = document.getElementById('debug-marker');
+  const dbgTarget = document.getElementById('debug-target');
+  const dbgStats  = document.getElementById('debug-stats');
+
+  document.getElementById('btn-debug').addEventListener('click', (e) => {
+    DEBUG = !DEBUG;
+    e.target.classList.toggle('dbg-on', DEBUG);
+    if (!DEBUG) {
+      dbgMarker.style.display = 'none';
+      dbgTarget.style.display = 'none';
+      dbgStats.style.display = 'none';
+    }
+  });
+
   cy.on('tap', 'edge', (e) => {
     const edge = e.target;
-    // Force a fresh container size measurement. Cheap; protects us if a panel
-    // resize happened between the last settleViewport and this click.
     cy.resize();
     const click = e.renderedPosition;
     const sPos  = edge.source().renderedPosition();
@@ -305,6 +348,29 @@ ${notesHtml}
     const dx = w / 2 - target.x;
     const dy = h / 2 - target.y;
     const cur = cy.pan();
+
+    if (DEBUG) {
+      // Place markers in PAGE coords (cy container is positioned absolutely
+      // inside <body>; its bounding rect gives the offset).
+      const r = cy.container().getBoundingClientRect();
+      dbgMarker.style.left = (r.left + click.x) + 'px';
+      dbgMarker.style.top  = (r.top  + click.y) + 'px';
+      dbgMarker.style.display = 'block';
+      dbgTarget.style.left = (r.left + target.x) + 'px';
+      dbgTarget.style.top  = (r.top  + target.y) + 'px';
+      dbgTarget.style.display = 'block';
+      dbgStats.innerHTML = (
+        '<b>edge:</b> ' + edge.source().id().slice(-20) + ' → ' + edge.target().id().slice(-20) +
+        '<br><span style="color:#f85149">red</span> click_r: (' + click.x.toFixed(1) + ', ' + click.y.toFixed(1) + ')' +
+        '<br><span style="color:#3fb950">green</span> target_r (where camera goes): (' + target.x.toFixed(1) + ', ' + target.y.toFixed(1) + ')' +
+        '<br>near: (' + near.x.toFixed(1) + ', ' + near.y.toFixed(1) + ')' +
+        '  far: (' + far.x.toFixed(1) + ', ' + far.y.toFixed(1) + ')' +
+        '<br>screen: ' + w + ' × ' + h + '  pan: (' + cur.x.toFixed(1) + ', ' + cur.y.toFixed(1) + ') zoom: ' + cy.zoom().toFixed(3) +
+        '<br>delta: (' + dx.toFixed(1) + ', ' + dy.toFixed(1) + ')'
+      );
+      dbgStats.style.display = 'block';
+    }
+
     cy.animate({
       pan: { x: cur.x + dx, y: cur.y + dy },
       duration: 260, easing: 'ease-in-out-cubic',
