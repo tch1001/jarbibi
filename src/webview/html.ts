@@ -276,25 +276,37 @@ ${notesHtml}
   });
 
   // Edge click → pan the graph view (NOT the editor) to the "mirror point" of
-  // the click on the far side of the edge. Specifically:
-  //   - Let N = the endpoint nearest the click; F = the far endpoint.
-  //   - Let v = click - N  (offset from near node centre to click).
-  //   - Pan camera so the graph position (F - v) is centered on screen.
-  // Because F - v = (1-t)F + tN where t is the parameter of click along the edge,
-  // clicking twice at corresponding spots bounces between the two ends.
+  // the click on the far side of the edge.
+  //
+  // Math in RENDERED (screen) coordinates — avoids depending on cy.zoom() being
+  // settled, which was the cause of the "first click pans wrong" bug.
+  //   N_r = nearest node centre in screen coords
+  //   F_r = far node centre in screen coords
+  //   click_r = click point in screen coords (e.renderedPosition)
+  //   target_r = F_r - (click_r - N_r)   // mirror across the far end
+  // We want target_r at screen centre (w/2, h/2) AFTER panning. Since panning
+  // by (dx, dy) shifts everything by (dx, dy) in screen coords:
+  //   dx = w/2 - target_r.x,  dy = h/2 - target_r.y
+  // Then animate cy.pan() by that delta. No zoom term, no model<->screen math.
   cy.on('tap', 'edge', (e) => {
     const edge = e.target;
-    const click = e.position;
-    const sPos = edge.source().position();
-    const tPos = edge.target().position();
+    // Force a fresh container size measurement. Cheap; protects us if a panel
+    // resize happened between the last settleViewport and this click.
+    cy.resize();
+    const click = e.renderedPosition;
+    const sPos  = edge.source().renderedPosition();
+    const tPos  = edge.target().renderedPosition();
     const ds = Math.hypot(click.x - sPos.x, click.y - sPos.y);
     const dt = Math.hypot(click.x - tPos.x, click.y - tPos.y);
     const near = ds < dt ? sPos : tPos;
     const far  = ds < dt ? tPos : sPos;
     const target = { x: far.x - (click.x - near.x), y: far.y - (click.y - near.y) };
-    const w = cy.width(), h = cy.height(), z = cy.zoom();
+    const w = cy.width(), h = cy.height();
+    const dx = w / 2 - target.x;
+    const dy = h / 2 - target.y;
+    const cur = cy.pan();
     cy.animate({
-      pan: { x: w / 2 - target.x * z, y: h / 2 - target.y * z },
+      pan: { x: cur.x + dx, y: cur.y + dy },
       duration: 260, easing: 'ease-in-out-cubic',
     });
   });
