@@ -45,7 +45,7 @@ export class CodeMapPanel {
   /** Set when the first webview 'ready' message arrives. */
   private webviewReady = false;
   /** Latest selection position from the editor — debounced through this. */
-  private pendingHighlight: { line: number; character: number; uri: string } | null = null;
+  private pendingHighlight: { line: number; character: number; uri: string; source: 'cursor' | 'hover' } | null = null;
   private highlightTimer: NodeJS.Timeout | null = null;
 
   private constructor(
@@ -70,7 +70,8 @@ export class CodeMapPanel {
       vscode.window.onDidChangeTextEditorSelection((e) => {
         if (!isRealSourceFile(e.textEditor.document)) return;
         if (e.textEditor.document.uri.toString() !== this.currentUri?.toString()) return;
-        this.scheduleHighlight(e.textEditor.document.uri, e.selections[0].active);
+        // Cursor moved = strong (orange) highlight.
+        this.scheduleHighlight(e.textEditor.document.uri, e.selections[0].active, 'cursor');
       }),
       // Hover provider: every time VS Code shows a hover popup in any supported
       // language, we get the cursor position. We never return a hover — we just
@@ -80,7 +81,8 @@ export class CodeMapPanel {
         {
           provideHover: (doc, pos) => {
             if (doc.uri.toString() === this.currentUri?.toString()) {
-              this.scheduleHighlight(doc.uri, pos);
+              // Hover = subtle (blue) highlight; distinct from cursor.
+              this.scheduleHighlight(doc.uri, pos, 'hover');
             }
             return null;
           },
@@ -90,9 +92,9 @@ export class CodeMapPanel {
     log('codemap', 'panel created; waiting for webview ready');
   }
 
-  /** Coalesce rapid cursor moves to one highlight per 30ms. */
-  private scheduleHighlight(uri: vscode.Uri, pos: vscode.Position): void {
-    this.pendingHighlight = { line: pos.line, character: pos.character, uri: uri.toString() };
+  /** Coalesce rapid cursor / hover moves to one highlight per 30ms. */
+  private scheduleHighlight(uri: vscode.Uri, pos: vscode.Position, source: 'cursor' | 'hover'): void {
+    this.pendingHighlight = { line: pos.line, character: pos.character, uri: uri.toString(), source };
     if (this.highlightTimer) return;
     this.highlightTimer = setTimeout(() => {
       this.highlightTimer = null;
@@ -103,17 +105,16 @@ export class CodeMapPanel {
 
   private emitHighlight(): void {
     if (!this.pendingHighlight || !this.lastFileMap || !this.webviewReady) return;
-    const { line, character } = this.pendingHighlight;
-    // Find the deepest function node whose bodyRange contains the position.
+    const { line, character, source } = this.pendingHighlight;
     let match: FileMapNode | undefined;
     for (const n of this.lastFileMap.nodes) {
       if (!n.bodyRange) continue;
       if (!n.bodyRange.contains(new vscode.Position(line, character))) continue;
-      // Prefer the deepest (smallest) match.
       if (!match || rangeArea(n.bodyRange) < rangeArea(match.bodyRange!)) match = n;
     }
     void this.panel.webview.postMessage({
       kind: 'highlight',
+      source,                       // 'cursor' or 'hover' — webview styles each differently
       nodeId: match?.id ?? null,
       line, character,
     });
@@ -362,7 +363,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 </div>
 <div id="layout">
   <div id="cy"></div>
-  <aside id="detail"><div class="placeholder">Click or hover a function to see its locals and external calls.</div></aside>
+  <aside id="detail"><div class="placeholder">Click a function to see its local variables.</div></aside>
 </div>
 <div id="unsupp" style="display:none;"></div>
 
@@ -387,28 +388,84 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   if (window.cytoscapeDagre) cytoscape.use(window.cytoscapeDagre);
 
   // ─────────── Cytoscape ───────────
+  // Layout strategy: each function is a PARENT compound node containing
+  // child "row" nodes (signature line, params, return, intra-file calls,
+  // inter-file calls). We let dagre lay out only the parent functions and
+  // type nodes; child rows are placed manually inside their parent after
+  // layout, top-to-bottom in section order.
+  const ROW_HEIGHT = 16;
+  const ROW_PAD = 6;
+  const NODE_WIDTH = 280;
+  const HEADER_HEIGHT = 22;
+  const SECTION_TITLE_HEIGHT = 16;
+
   const cy = cytoscape({
     container: document.getElementById('cy'),
     elements: [],
     style: [
-      { selector: 'node', style: {
+      // Parent compound (the function "table" itself).
+      { selector: 'node[role = "table"]', style: {
           'shape': 'round-rectangle',
           'background-color': '#1c2128',
+          'background-opacity': 1,
           'border-color': '#484f58', 'border-width': 1,
-          'color': '#e6edf3', 'font-size': 11,
-          'font-family': 'ui-monospace, monospace',
-          'text-valign': 'center', 'text-halign': 'center',
-          'text-wrap': 'wrap', 'text-max-width': 320,
-          'padding': 6,
-          'width': 220,
-          'height': 'data(heightPx)',
           'label': 'data(displayLabel)',
+          'color': '#e6edf3',
+          'font-size': 12, 'font-weight': 'bold',
+          'font-family': 'ui-monospace, monospace',
+          'text-valign': 'top', 'text-halign': 'center',
+          'text-margin-y': 4,
+          'padding': 4,
       } },
-      { selector: 'node[kind = "type"]', style: {
+      // Section title row (params / returns / calls / externals).
+      { selector: 'node[role = "section"]', style: {
+          'shape': 'rectangle',
+          'background-color': '#161b22',
+          'border-width': 0,
+          'label': 'data(displayLabel)',
+          'color': '#8b949e',
+          'font-size': 9.5, 'font-weight': 'bold',
+          'font-family': 'ui-monospace, monospace',
+          'text-valign': 'center', 'text-halign': 'left',
+          'text-margin-x': 6,
+          'width': NODE_WIDTH - 8,
+          'height': SECTION_TITLE_HEIGHT,
+      } },
+      // Individual row inside a section.
+      { selector: 'node[role = "row"]', style: {
+          'shape': 'rectangle',
+          'background-color': '#0d1117',
+          'border-width': 0,
+          'label': 'data(displayLabel)',
+          'color': '#e6edf3',
+          'font-size': 10,
+          'font-family': 'ui-monospace, monospace',
+          'text-valign': 'center', 'text-halign': 'left',
+          'text-margin-x': 12,
+          'width': NODE_WIDTH - 8,
+          'height': ROW_HEIGHT,
+      } },
+      { selector: 'node[role = "row"][rowKind = "intra-call"]', style: { 'color': '#79c0ff' } },
+      { selector: 'node[role = "row"][rowKind = "inter-call"]', style: { 'color': '#7ee787' } },
+      { selector: 'node[role = "row"][rowKind = "return"]', style: { 'color': '#ffa657' } },
+      { selector: 'node[role = "row"][rowKind = "param"]', style: { 'color': '#d2a8ff' } },
+      // Type nodes (struct/enum/trait/class) — simple coloured box.
+      { selector: 'node[role = "type"]', style: {
+          'shape': 'round-rectangle',
           'background-color': '#1e40af', 'border-color': '#3b82f6',
-          'color': '#ffffff', 'font-weight': 'bold',
+          'border-width': 1, 'color': '#ffffff', 'font-weight': 'bold',
+          'font-size': 12, 'font-family': 'ui-monospace, monospace',
+          'text-valign': 'center', 'text-halign': 'center',
+          'label': 'data(displayLabel)',
+          'padding': 8, 'width': 'label', 'height': 'label',
       } },
-      { selector: 'node.hl', style: {
+      // Two highlight kinds.
+      // Hover = subtle blue glow.
+      { selector: 'node.hl-hover', style: {
+          'border-color': '#58a6ff', 'border-width': 2,
+      } },
+      // Cursor = strong orange.
+      { selector: 'node.hl-cursor', style: {
           'border-color': '#f0883e', 'border-width': 3,
       } },
       { selector: 'edge', style: {
@@ -419,6 +476,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       { selector: 'edge[kind = "has-method"]', style: {
           'line-color': '#3b82f6', 'target-arrow-color': '#3b82f6',
           'line-style': 'dashed',
+      } },
+      { selector: 'edge[kind = "intra-row"]', style: {
+          'line-color': '#30363d', 'target-arrow-color': '#30363d',
+          'curve-style': 'bezier',
       } },
     ],
     wheelSensitivity: 0.3,
@@ -467,14 +528,49 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 
   // ─────────── node click → reveal ───────────
   cy.on('tap', 'node', (e) => {
-    vscode.postMessage({ kind: 'reveal', nodeId: e.target.id() });
-    showDetailFor(e.target.id());
+    const n = e.target;
+    const role = n.data('role');
+    if (role === 'row') {
+      // Clicking a row reveals its specific range (param/return have none, so
+      // those just open the function header).
+      const meta = rowMeta.get(n.id());
+      const parentId = meta?.parentId || n.parent().first()?.id();
+      vscode.postMessage({
+        kind: 'reveal',
+        nodeId: parentId,
+        rangeOverride: meta?.range,
+      });
+      if (parentId) showDetailFor(parentId);
+      return;
+    }
+    if (role === 'table' || role === 'type') {
+      vscode.postMessage({ kind: 'reveal', nodeId: n.id() });
+      showDetailFor(n.id());
+    }
   });
 
-  // ─────────── drag persistence ───────────
+  // ─────────── drag persistence (only for table / type parents) ───────────
   cy.on('dragfree', 'node', (e) => {
     const n = e.target;
+    const role = n.data('role');
+    if (role !== 'table' && role !== 'type') return;
     vscode.postMessage({ kind: 'savePosition', nodeId: n.id(), position: n.position() });
+    // Re-stack the moved parent's children.
+    const childIds = childIdsByParent.get(n.id());
+    if (childIds && childIds.length > 0) {
+      cy.batch(() => {
+        const pPos = n.position();
+        let y = pPos.y - (childIds.length * (ROW_HEIGHT + 1)) / 2 + HEADER_HEIGHT;
+        for (const cid of childIds) {
+          const child = cy.getElementById(cid);
+          if (!child || !child.length) continue;
+          const isSection = child.data('role') === 'section';
+          const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
+          child.position({ x: pPos.x, y: y + h / 2 });
+          y += h + 1;
+        }
+      });
+    }
   });
 
   // ─────────── toolbar ───────────
@@ -500,28 +596,88 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     }
   }
 
-  // ─────────── most recent file map for detail-strip rendering ───────────
+  // ─────────── data + per-row index ───────────
+  // currentNodes is the raw FileMapNode payload from the extension.
+  // tableNodeIds maps each function's main id (the "table" parent) to the
+  // list of child row ids in vertical order, used for manual stacking.
   let currentNodes = [];
+  const childIdsByParent = new Map();
+  // rowId → { parentId, range } so clicking a row reveals the exact code site.
+  const rowMeta = new Map();
+  // parentId (function node) → its current bounding-box position.
+  const tableHeightCache = new Map();
 
-  function clampLoc(loc) {
-    const px = 30 + (loc || 1) * 4;     // baseline 30 + 4px per LOC
-    return Math.max(30, Math.min(280, px));
-  }
-  function buildNodeLabel(n) {
-    if (n.kind === 'type') {
-      return n.label + (n.fieldCount ? ' (' + n.fieldCount + ')' : '');
+  // Parse params text into individual parameter rows.
+  // Rust: "(a: T1, b: T2)"  → ["a: T1", "b: T2"]
+  // TS:   "(a: T1, b?: T2)" → ["a: T1", "b?: T2"]
+  function splitParams(sig) {
+    if (!sig) return [];
+    // Strip leading "(" and the matching trailing ")", but stop at the FIRST
+    // unbalanced ")" so we don't eat into the return-type suffix.
+    let s = sig.trim();
+    if (s[0] !== '(') return [];
+    let depth = 0;
+    let end = -1;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(' || s[i] === '<' || s[i] === '[' || s[i] === '{') depth++;
+      else if (s[i] === ')' || s[i] === '>' || s[i] === ']' || s[i] === '}') {
+        depth--;
+        if (depth === 0 && s[i] === ')') { end = i; break; }
+      }
     }
-    // Method / function: name on top, signature underneath.
-    const head = n.label + (n.signature ? n.signature : '()');
-    const locLine = n.loc ? '  ' + n.loc + ' LOC' : '';
-    return head + locLine;
+    if (end < 1) return [];
+    const inner = s.slice(1, end).trim();
+    if (!inner) return [];
+    // Split on commas that are at depth 0.
+    const parts = [];
+    let cur = '';
+    depth = 0;
+    for (let i = 0; i < inner.length; i++) {
+      const c = inner[i];
+      if (c === '(' || c === '<' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === '>' || c === ']' || c === '}') depth--;
+      if (c === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; }
+      else cur += c;
+    }
+    if (cur.trim()) parts.push(cur.trim());
+    return parts;
+  }
+
+  // Extract the return-type suffix from a signature.
+  // Rust: "(...) -> T" → "T"
+  // TS:   "(...) : T"  → "T"
+  function extractReturnType(sig) {
+    if (!sig) return null;
+    // Find the closing paren at depth 0
+    let depth = 0;
+    let close = -1;
+    for (let i = 0; i < sig.length; i++) {
+      if (sig[i] === '(') depth++;
+      else if (sig[i] === ')') { depth--; if (depth === 0) { close = i; break; } }
+    }
+    if (close < 0) return null;
+    let after = sig.slice(close + 1).trim();
+    if (after.startsWith('->')) after = after.slice(2).trim();
+    else if (after.startsWith(':')) after = after.slice(1).trim();
+    return after || null;
+  }
+
+  // Build a 'displayLabel' for an intra-file call row.
+  function rowIntraText(targetName, callerName) {
+    return '→ ' + targetName + '()';
+  }
+  // Inter-file call: "self.db.query()" → "self.db ⤳ query"
+  function rowInterText(group, call) {
+    const receiver = group.receiver || (group.receiverKind === 'free' ? '' : '?');
+    if (!receiver) return '⤳ ' + call.name + '()';
+    return receiver + ' ⤳ ' + call.name + '()';
   }
 
   function showDetailFor(nodeId) {
     const n = currentNodes.find((x) => x.id === nodeId);
     const d = document.getElementById('detail');
     if (!n || n.kind === 'type') {
-      d.innerHTML = '<div class="placeholder">Select or hover a function to see its locals and external calls.</div>';
+      d.innerHTML = '<div class="placeholder">Select or hover a function to see its locals.</div>';
       return;
     }
     let html = '';
@@ -537,30 +693,11 @@ function buildShellHtml(cspSource: string, nonce: string): string {
         html += '<div class="item" data-range="' + JSON.stringify(v.range).replace(/"/g, '&quot;') + '">' + escapeText(v.name) + ty + '</div>';
       }
       html += '</div>';
-    }
-
-    if (n.externals && n.externals.length > 0) {
-      // Sort groups by receiver kind (self / this first, then types, then unknown)
-      const order = { 'self': 1, 'self-field': 2, 'this': 3, 'this-field': 4, 'type': 5, 'variable': 6, 'free': 7, 'unknown': 8 };
-      const sorted = n.externals.slice().sort((a, b) =>
-        (order[a.receiverKind] || 99) - (order[b.receiverKind] || 99));
-      for (const g of sorted) {
-        const receiverLabel = g.receiver || (g.receiverKind === 'free' ? '<free>' : '<unknown>');
-        html += '<div class="group externals">';
-        html += '<div class="head"><span class="recv">' + escapeText(receiverLabel) + '</span> <span class="kind">' + escapeText(g.receiverKind) + '</span></div>';
-        for (const c of g.calls) {
-          html += '<div class="item" data-range="' + JSON.stringify(c.range).replace(/"/g, '&quot;') + '">' + escapeText(c.name) + '()</div>';
-        }
-        html += '</div>';
-      }
-    }
-
-    if ((!n.locals || n.locals.length === 0) && (!n.externals || n.externals.length === 0)) {
-      html += '<div class="placeholder">No locals or external calls extracted.</div>';
+    } else {
+      html += '<div class="placeholder">No local variables in this function.</div>';
     }
 
     d.innerHTML = html;
-    // Click handlers on items → reveal that range in the editor.
     for (const el of d.querySelectorAll('.item')) {
       el.addEventListener('click', () => {
         try {
@@ -608,12 +745,20 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       return;
     }
     if (msg.kind === 'highlight') {
-      cy.nodes().removeClass('hl');
+      // Two kinds of highlight, styled differently:
+      //   source === 'cursor' → strong orange border (caret moved into this fn)
+      //   source === 'hover'  → subtle blue border  (user dwelt on this symbol)
+      const cls = msg.source === 'hover' ? 'hl-hover' : 'hl-cursor';
+      // Clear ONLY this kind so the other one stays visible — cursor + hover
+      // can both light up the same or different nodes at once.
+      cy.nodes().removeClass(cls);
       if (msg.nodeId) {
         const n = cy.getElementById(msg.nodeId);
         if (n && n.length) {
-          n.addClass('hl');
-          showDetailFor(msg.nodeId);
+          n.addClass(cls);
+          // Cursor changes update the detail strip; hover doesn't (to avoid
+          // detail-strip thrashing as the mouse moves).
+          if (msg.source === 'cursor') showDetailFor(msg.nodeId);
         }
       }
       return;
@@ -633,33 +778,182 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     const recvT = performance.now();
     currentNodes = msg.nodes;
 
+    // Build elements: types stay simple, functions become compound parents
+    // with child rows for params / return / intra calls / inter calls.
+    childIdsByParent.clear();
+    rowMeta.clear();
+    tableHeightCache.clear();
+
     const elements = [];
+    // Map name → in-file function node id (used to make intra-call rows clickable).
+    const idByName = new Map();
     for (const n of msg.nodes) {
+      if (n.kind === 'method' || n.kind === 'function') idByName.set(n.label, n.id);
+    }
+
+    for (const n of msg.nodes) {
+      if (n.kind === 'type') {
+        elements.push({
+          data: {
+            id: n.id, role: 'type',
+            displayLabel: n.label + (n.fieldCount ? ' (' + n.fieldCount + ')' : ''),
+            kind: n.kind,
+          },
+        });
+        continue;
+      }
+      // Function or method → table parent.
+      const params = splitParams(n.signature || '');
+      const retType = extractReturnType(n.signature || '');
+      // Collect intra calls for this function from msg.edges where from === n.id
+      const intraCalls = msg.edges
+        .filter((e) => e.from === n.id && e.kind === 'calls')
+        .map((e) => {
+          const target = msg.nodes.find((x) => x.id === e.to);
+          return target ? target.label : null;
+        })
+        .filter((x) => x);
+      const intraSeen = new Set();
+      const intraDedup = [];
+      for (const t of intraCalls) { if (!intraSeen.has(t)) { intraSeen.add(t); intraDedup.push(t); } }
+      const externals = n.externals || [];
+
+      // Parent table node — no width/height set; we compute height ourselves
+      // and set width via a fixed value. dagre will lay out parents only.
+      const header = (n.label || '') + (retType ? '' : '') + (n.loc ? '  ' + n.loc + ' LOC' : '');
       elements.push({
         data: {
-          id: n.id,
+          id: n.id, role: 'table',
+          displayLabel: header,
           kind: n.kind,
-          displayLabel: buildNodeLabel(n),
-          heightPx: n.kind === 'type' ? 40 : clampLoc(n.loc),
         },
       });
+
+      const childIds = [];
+      const addRow = (idSuffix, rowKind, label, range) => {
+        const rowId = n.id + '/' + idSuffix;
+        elements.push({
+          data: {
+            id: rowId, parent: n.id, role: 'row',
+            rowKind, displayLabel: label,
+          },
+        });
+        childIds.push(rowId);
+        if (range) rowMeta.set(rowId, { parentId: n.id, range });
+      };
+      const addSection = (idSuffix, label) => {
+        const secId = n.id + '/sec-' + idSuffix;
+        elements.push({
+          data: {
+            id: secId, parent: n.id, role: 'section',
+            displayLabel: label,
+          },
+        });
+        childIds.push(secId);
+      };
+
+      // PARAMS
+      if (params.length > 0) {
+        addSection('params', 'params');
+        let pi = 0;
+        for (const p of params) addRow('p' + (pi++), 'param', p, null);
+      }
+      // RETURN
+      if (retType) {
+        addSection('return', 'return');
+        addRow('ret', 'return', retType, null);
+      }
+      // INTRA-FILE CALLS
+      if (intraDedup.length > 0) {
+        addSection('intra', 'calls in this file');
+        let ii = 0;
+        for (const targetName of intraDedup) {
+          // For intra rows the click target is the called function's body.
+          const targetId = idByName.get(targetName);
+          const targetNode = currentNodes.find((x) => x.id === targetId);
+          addRow('i' + (ii++), 'intra-call', rowIntraText(targetName), targetNode?.bodyRange || null);
+          if (targetId) rowMeta.set(n.id + '/i' + (ii - 1), { parentId: targetId, range: targetNode?.bodyRange });
+        }
+      }
+      // INTER-FILE CALLS (externals)
+      if (externals.length > 0) {
+        addSection('inter', 'calls outside this file');
+        const order = { 'self': 1, 'self-field': 2, 'this': 3, 'this-field': 4, 'type': 5, 'variable': 6, 'free': 7, 'unknown': 8 };
+        const sorted = externals.slice().sort((a, b) =>
+          (order[a.receiverKind] || 99) - (order[b.receiverKind] || 99));
+        let xi = 0;
+        for (const g of sorted) {
+          for (const c of g.calls) {
+            addRow('x' + (xi++), 'inter-call', rowInterText(g, c), c.range);
+          }
+        }
+      }
+
+      childIdsByParent.set(n.id, childIds);
     }
+
     let eid = 0;
     for (const e of msg.edges) {
+      // Skip 'calls' edges between functions — those are now represented as
+      // intra-call ROWS inside each function's table. Keep has-method edges so
+      // the type hierarchy is visible.
+      if (e.kind === 'calls') continue;
       elements.push({ data: { id: 'e' + (eid++), source: e.from, target: e.to, kind: e.kind } });
     }
 
     cy.elements().remove();
     cy.add(elements);
-    cy.layout({ name: 'dagre', rankDir: 'LR', nodeSep: 30, rankSep: 80 }).run();
 
-    // Apply saved positions over the dagre output.
+    // Layout: dagre over the top-level (non-child) nodes. Cytoscape handles
+    // compound layout by sizing parents to fit children automatically — but
+    // we want children stacked vertically, which dagre doesn't do natively
+    // for children. We do that ourselves: after dagre, walk each parent and
+    // place its children in a column below the parent's header.
+    cy.layout({ name: 'dagre', rankDir: 'LR', nodeSep: 30, rankSep: 100,
+                ranker: 'longest-path' }).run();
+
+    cy.batch(() => {
+      for (const [parentId, childIds] of childIdsByParent.entries()) {
+        const parent = cy.getElementById(parentId);
+        if (!parent || !parent.length) continue;
+        const pPos = parent.position();
+        // Place children starting just under the header, stacked downward.
+        let y = pPos.y - (childIds.length * (ROW_HEIGHT + 1)) / 2 + HEADER_HEIGHT;
+        for (const cid of childIds) {
+          const child = cy.getElementById(cid);
+          if (!child || !child.length) continue;
+          const isSection = child.data('role') === 'section';
+          const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
+          child.position({ x: pPos.x, y: y + h / 2 });
+          y += h + 1;
+        }
+      }
+    });
+
     const saved = msg.savedPositions || {};
     if (Object.keys(saved).length > 0) {
       cy.batch(() => {
         for (const id of Object.keys(saved)) {
           const n = cy.getElementById(id);
-          if (n && n.length) n.position(saved[id]);
+          if (n && n.length && n.data('role') === 'table') n.position(saved[id]);
+          if (n && n.length && n.data('role') === 'type')  n.position(saved[id]);
+        }
+      });
+      // After moving parents, re-stack their children.
+      cy.batch(() => {
+        for (const [parentId, childIds] of childIdsByParent.entries()) {
+          const parent = cy.getElementById(parentId);
+          if (!parent || !parent.length) continue;
+          const pPos = parent.position();
+          let y = pPos.y - (childIds.length * (ROW_HEIGHT + 1)) / 2 + HEADER_HEIGHT;
+          for (const cid of childIds) {
+            const child = cy.getElementById(cid);
+            if (!child || !child.length) continue;
+            const isSection = child.data('role') === 'section';
+            const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
+            child.position({ x: pPos.x, y: y + h / 2 });
+            y += h + 1;
+          }
         }
       });
     }
