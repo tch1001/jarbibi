@@ -9,6 +9,7 @@
 import * as vscode from 'vscode';
 import { buildFileMap } from '../graph/tsFileMap.js';
 import { nonce as makeNonce } from './html.js';
+import { log } from '../log.js';
 
 export class CodeMapPanel {
   private static current: CodeMapPanel | undefined;
@@ -57,13 +58,33 @@ export class CodeMapPanel {
     this.inFlight = true;
     try {
       const editor = vscode.window.activeTextEditor;
-      if (!editor) return;
+      if (!editor) {
+        log('codemap', 'refresh: no active editor; skipping');
+        this.panel.webview.postMessage({
+          kind: 'status',
+          message: 'No active editor. Focus a source file to populate the code map.',
+        });
+        return;
+      }
       this.currentUri = editor.document.uri;
+      log('codemap', `refresh: ${editor.document.uri.path} (${editor.document.languageId}, ${editor.document.lineCount} lines)`);
 
       const totalT0 = performance.now();
-      const fileMap = await buildFileMap(editor.document);
+      let fileMap;
+      try {
+        fileMap = await buildFileMap(editor.document);
+      } catch (e) {
+        log('codemap', 'buildFileMap THREW:', e);
+        this.panel.webview.postMessage({
+          kind: 'error',
+          message: 'tree-sitter failed: ' + (e instanceof Error ? e.message : String(e)),
+          file: editor.document.uri.path,
+        });
+        return;
+      }
       const builtAt = performance.now();
       if (!fileMap) {
+        log('codemap', `language "${editor.document.languageId}" not supported by tree-sitter`);
         this.panel.webview.postMessage({
           kind: 'unsupported',
           languageId: editor.document.languageId,
@@ -71,7 +92,7 @@ export class CodeMapPanel {
         });
         return;
       }
-      // Strip vscode.Range to JSON-friendly form before posting.
+      log('codemap', `built: nodes=${fileMap.nodes.length} edges=${fileMap.edges.length} parse=${fileMap.perf.parseMs.toFixed(1)}ms extract=${fileMap.perf.extractMs.toFixed(1)}ms total=${(builtAt - totalT0).toFixed(1)}ms`);
       const payload = {
         kind: 'map' as const,
         file: editor.document.uri.path,
@@ -86,13 +107,14 @@ export class CodeMapPanel {
           parseMs: fileMap.perf.parseMs,
           extractMs: fileMap.perf.extractMs,
           buildTotalMs: builtAt - totalT0,
-          // Time from when we hit `await this.panel.webview.postMessage` is hard
-          // to measure host-side. Webview reports its own render time back.
-          extensionTotalMs: 0, // filled below
+          extensionTotalMs: 0,
         },
       };
       payload.perf.extensionTotalMs = performance.now() - totalT0;
-      this.panel.webview.postMessage(payload);
+      const ok = this.panel.webview.postMessage(payload);
+      log('codemap', 'postMessage returned', String(ok));
+    } catch (e) {
+      log('codemap', 'refresh outer THREW:', e);
     } finally {
       this.inFlight = false;
       if (this.queued) { this.queued = false; void this.refresh(); }
@@ -180,7 +202,15 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 <script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
-  cytoscape.use(window.cytoscapeDagre);
+  // Sanity: confirm Cytoscape actually loaded.
+  if (typeof cytoscape !== 'function') {
+    document.getElementById('cy').style.display = 'none';
+    const u = document.getElementById('unsupp');
+    u.style.display = 'block';
+    u.style.color = '#f85149';
+    u.textContent = 'Cytoscape did not load. CSP may be blocking https://cdn.jsdelivr.net. Open Help → Toggle Developer Tools and check the Console.';
+  }
+  if (window.cytoscapeDagre) cytoscape.use(window.cytoscapeDagre);
 
   const cy = cytoscape({
     container: document.getElementById('cy'),
@@ -242,6 +272,27 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       u.textContent = 'Tree-sitter has no grammar for "' + msg.languageId + '". '
         + 'Code map will reactivate when you focus a supported file (rust / ts / tsx / js / py / go).';
       document.getElementById('file').textContent = msg.file;
+      paintStat('s-parse', null); paintStat('s-extract', null);
+      paintStat('s-post', null); paintStat('s-render', null); paintStat('s-total', null);
+      return;
+    }
+    if (msg.kind === 'error') {
+      document.getElementById('cy').style.display = 'none';
+      const u = document.getElementById('unsupp');
+      u.style.display = 'block';
+      u.style.color = '#f85149';
+      u.textContent = 'Error: ' + msg.message + '\n\nOpen the View → Output panel and pick "Jarbibi" from the dropdown for full logs.';
+      document.getElementById('file').textContent = msg.file || '';
+      paintStat('s-parse', null); paintStat('s-extract', null);
+      paintStat('s-post', null); paintStat('s-render', null); paintStat('s-total', null);
+      return;
+    }
+    if (msg.kind === 'status') {
+      document.getElementById('cy').style.display = 'none';
+      const u = document.getElementById('unsupp');
+      u.style.display = 'block';
+      u.style.color = '';
+      u.textContent = msg.message;
       paintStat('s-parse', null); paintStat('s-extract', null);
       paintStat('s-post', null); paintStat('s-render', null); paintStat('s-total', null);
       return;

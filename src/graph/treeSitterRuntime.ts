@@ -18,6 +18,7 @@
 
 import * as vscode from 'vscode';
 import { Parser, Language, Node, Tree } from 'web-tree-sitter';
+import { log } from '../log.js';
 
 // Type aliases — keep the rest of the codebase referring to TsNode / TsTree
 // so we can swap the underlying lib if web-tree-sitter rotates its API again.
@@ -65,11 +66,27 @@ async function ensureRuntime(): Promise<void> {
   if (parserInitPromise) return parserInitPromise;
   if (!extensionUri) throw new Error('treeSitterRuntime: setExtensionUri() was not called');
   const runtimeUri = vscode.Uri.joinPath(extensionUri, 'resources', 'wasm', 'tree-sitter.wasm');
+  log('ts', 'Parser.init starting, runtime wasm =', runtimeUri.fsPath);
+  // Check the file actually exists before init — gives a clearer error than
+  // an opaque WASM instantiation failure.
+  try {
+    await vscode.workspace.fs.stat(runtimeUri);
+  } catch (e) {
+    log('ts', 'FATAL: runtime wasm not found:', runtimeUri.fsPath, String(e));
+    throw new Error(`tree-sitter runtime wasm missing at ${runtimeUri.fsPath}`);
+  }
   parserInitPromise = Parser.init({
     locateFile: (filename: string) => {
+      log('ts', 'Parser.init.locateFile asked for', filename);
       if (filename === 'tree-sitter.wasm') return runtimeUri.fsPath;
       return filename;
     },
+  }).then(() => {
+    log('ts', 'Parser.init OK');
+  }).catch((e: unknown) => {
+    log('ts', 'Parser.init FAILED:', e);
+    parserInitPromise = null;  // allow retry on next call
+    throw e;
   });
   return parserInitPromise;
 }
@@ -81,8 +98,21 @@ export async function getParser(languageId: LanguageId): Promise<Parser> {
   let lang = languageCache.get(languageId);
   if (!lang) {
     const wasmUri = vscode.Uri.joinPath(extensionUri, 'resources', 'wasm', WASM_FILENAMES[languageId]);
-    lang = await Language.load(wasmUri.fsPath);
+    log('ts', `Loading grammar ${languageId} from`, wasmUri.fsPath);
+    try {
+      await vscode.workspace.fs.stat(wasmUri);
+    } catch {
+      log('ts', `grammar wasm missing: ${wasmUri.fsPath}`);
+      throw new Error(`grammar wasm missing at ${wasmUri.fsPath}`);
+    }
+    try {
+      lang = await Language.load(wasmUri.fsPath);
+    } catch (e) {
+      log('ts', `Language.load(${languageId}) FAILED:`, e);
+      throw e;
+    }
     languageCache.set(languageId, lang);
+    log('ts', `Language ${languageId} loaded OK`);
   }
   const parser = new Parser();
   parser.setLanguage(lang);
@@ -94,13 +124,20 @@ export async function getParser(languageId: LanguageId): Promise<Parser> {
  * edit session are free.
  */
 export async function parse(doc: vscode.TextDocument): Promise<TsTree | null> {
-  if (!isSupported(doc.languageId)) return null;
+  if (!isSupported(doc.languageId)) {
+    log('ts', `parse: skipping unsupported language "${doc.languageId}" (${doc.uri.path})`);
+    return null;
+  }
   const key = doc.uri.toString();
   const cached = treeCache.get(key);
   if (cached && cached.version === doc.version) return cached.tree;
   const parser = await getParser(doc.languageId);
-  const tree = parser.parse(doc.getText());
-  if (!tree) return null;
+  const text = doc.getText();
+  const tree = parser.parse(text);
+  if (!tree) {
+    log('ts', `parse returned null for ${doc.uri.path} (${text.length} bytes)`);
+    return null;
+  }
   treeCache.set(key, { version: doc.version, tree });
   return tree;
 }

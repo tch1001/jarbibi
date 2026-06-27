@@ -7,6 +7,7 @@
 
 import * as vscode from 'vscode';
 import { setExtensionUri as setTsExtensionUri } from './graph/treeSitterRuntime.js';
+import { log, showChannel } from './log.js';
 import { showCallGraph } from './commands/showCallGraph.js';
 import { showClassHierarchy } from './commands/showClassHierarchy.js';
 import { showTypeRelations } from './commands/showTypeRelations.js';
@@ -20,6 +21,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const extensionUri = context.extensionUri;
   const layoutStore = new LayoutStore(context.globalState);
   setTsExtensionUri(extensionUri);
+  log('ext', `activated. extensionUri=${extensionUri.fsPath}`);
 
   context.subscriptions.push(
     vscode.commands.registerCommand(
@@ -57,6 +59,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(
       'jarbibi.clearLayoutCache',
       () => clearLayoutCache(layoutStore),
+    ),
+    vscode.commands.registerCommand(
+      'jarbibi.showLogs',
+      () => showChannel(),
     ),
   );
 }

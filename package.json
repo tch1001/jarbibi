@@ -72,6 +72,11 @@
         "category": "Jarbibi"
       },
       {
+        "command": "jarbibi.showLogs",
+        "title": "Jarbibi: Show Logs (output channel)",
+        "category": "Jarbibi"
+      },
+      {
         "command": "jarbibi.diagnoseLsp",
         "title": "Jarbibi: Diagnose LSP at Cursor (probe call hierarchy + symbols)",
         "category": "Jarbibi"
