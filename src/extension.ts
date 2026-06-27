@@ -46,7 +46,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand(
       'jarbibi.showCodeMap',
-      () => showCodeMap(extensionUri),
+      () => showCodeMap(extensionUri, layoutStore),
     ),
     vscode.commands.registerCommand(
       'jarbibi.diagnoseLsp',
