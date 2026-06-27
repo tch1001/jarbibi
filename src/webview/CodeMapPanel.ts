@@ -212,6 +212,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   #perf .stat.fast .v { color: var(--good); }
   #cy { width: 100%; height: calc(100vh - 28px); }
   #unsupp { padding: 20px; color: var(--muted); font-size: 13px; }
+  body.panning, body.panning #cy { cursor: grabbing !important; }
 </style>
 </head><body>
 <div id="perf">
@@ -276,10 +277,61 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       } },
     ],
     wheelSensitivity: 0.3,
+    // Same custom input scheme as the call-graph view (src/webview/html.ts).
+    // L-click node → reveal · R-drag → pan (grabbing cursor) · wheel → pan ↕ ·
+    // shift+wheel → pan ↔ · cmd/ctrl+wheel → zoom anchored to cursor.
+    userPanningEnabled: false,
+    userZoomingEnabled: false,
+    boxSelectionEnabled: false,
   });
 
   cy.on('tap', 'node', (e) => {
     vscode.postMessage({ kind: 'reveal', nodeId: e.target.id() });
+  });
+
+  // ─── Custom input controls (mirror src/webview/html.ts) ───
+  const container = cy.container();
+
+  // Suppress browser context menu so right-drag pan works cleanly.
+  container.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // Wheel: plain = pan ↕, shift = pan ↔, cmd/ctrl = zoom at cursor.
+  container.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.metaKey || e.ctrlKey) {
+      const cRect = container.getBoundingClientRect();
+      const rPos = { x: e.clientX - cRect.left, y: e.clientY - cRect.top };
+      const step = Math.exp(-e.deltaY * 0.0015);
+      const newZoom = Math.max(0.05, Math.min(8, cy.zoom() * step));
+      cy.zoom({ level: newZoom, renderedPosition: rPos });
+    } else if (e.shiftKey) {
+      const dx = e.deltaX !== 0 ? e.deltaX : e.deltaY;
+      cy.panBy({ x: -dx, y: 0 });
+    } else {
+      cy.panBy({ x: -e.deltaX, y: -e.deltaY });
+    }
+  }, { passive: false });
+
+  // Right-mouse drag → pan.
+  let rightPan = null;
+  container.addEventListener('mousedown', (e) => {
+    if (e.button !== 2) return;
+    rightPan = { lastX: e.clientX, lastY: e.clientY };
+    document.body.classList.add('panning');
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!rightPan) return;
+    const dx = e.clientX - rightPan.lastX;
+    const dy = e.clientY - rightPan.lastY;
+    rightPan.lastX = e.clientX; rightPan.lastY = e.clientY;
+    cy.panBy({ x: dx, y: dy });
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (rightPan && e.button === 2) {
+      rightPan = null;
+      document.body.classList.remove('panning');
+    }
   });
 
   function fmt(ms) {
