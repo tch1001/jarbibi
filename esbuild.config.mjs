@@ -16,7 +16,13 @@ const config = {
   platform: 'node',
   target: 'node18',
   outfile: 'dist/extension.js',
-  external: ['vscode'],
+  // web-tree-sitter's emscripten glue uses createRequire(import.meta.url) to
+  // resolve sibling files at runtime. If we bundle it, import.meta.url becomes
+  // dist/extension.js (or undefined under CJS), and Parser.init fails with:
+  //   "filename must be a file URL... Received undefined"
+  // Keeping it external means the .cjs is loaded from node_modules at runtime,
+  // where its self-relative paths work correctly.
+  external: ['vscode', 'web-tree-sitter'],
   sourcemap: !production,
   minify: production,
   logLevel: 'info',
