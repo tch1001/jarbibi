@@ -317,7 +317,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       const u = document.getElementById('unsupp');
       u.style.display = 'block';
       u.style.color = '#f85149';
-      u.textContent = 'Error: ' + msg.message + '\n\nOpen the View → Output panel and pick "Jarbibi" from the dropdown for full logs.';
+      u.textContent = 'Error: ' + msg.message + ' — open the Jarbibi output channel for full logs.';
       document.getElementById('file').textContent = msg.file || '';
       paintStat('s-parse', null); paintStat('s-extract', null);
       paintStat('s-post', null); paintStat('s-render', null); paintStat('s-total', null);
