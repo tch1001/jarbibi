@@ -17,7 +17,12 @@
 // carry byte/row/column ranges natively.
 
 import * as vscode from 'vscode';
-import Parser from 'web-tree-sitter';
+import { Parser, Language, Node, Tree } from 'web-tree-sitter';
+
+// Type aliases — keep the rest of the codebase referring to TsNode / TsTree
+// so we can swap the underlying lib if web-tree-sitter rotates its API again.
+export type TsNode = Node;
+export type TsTree = Tree;
 
 export type LanguageId = 'rust' | 'typescript' | 'typescriptreact' | 'javascript'
   | 'python' | 'go' | 'cpp' | 'c';
@@ -35,8 +40,10 @@ const WASM_FILENAMES: Record<LanguageId, string> = {
 };
 
 let parserInitPromise: Promise<void> | null = null;
-const languageCache = new Map<LanguageId, Parser.Language>();
-const treeCache = new Map<string, { version: number; tree: Parser.Tree }>();
+const languageCache = new Map<LanguageId, Language>();
+// `TsTree` is the tree handle returned by parser.parse(); in 0.25 it's an
+// instance type, not a namespace property — use the constructor's prototype.
+const treeCache = new Map<string, { version: number; tree: ReturnType<Parser['parse']> }>();
 
 let extensionUri: vscode.Uri | null = null;
 
@@ -74,7 +81,7 @@ export async function getParser(languageId: LanguageId): Promise<Parser> {
   let lang = languageCache.get(languageId);
   if (!lang) {
     const wasmUri = vscode.Uri.joinPath(extensionUri, 'resources', 'wasm', WASM_FILENAMES[languageId]);
-    lang = await Parser.Language.load(wasmUri.fsPath);
+    lang = await Language.load(wasmUri.fsPath);
     languageCache.set(languageId, lang);
   }
   const parser = new Parser();
@@ -86,7 +93,7 @@ export async function getParser(languageId: LanguageId): Promise<Parser> {
  * Parse a document. Caches by (uri, version) so multiple calls within the same
  * edit session are free.
  */
-export async function parse(doc: vscode.TextDocument): Promise<Parser.Tree | null> {
+export async function parse(doc: vscode.TextDocument): Promise<TsTree | null> {
   if (!isSupported(doc.languageId)) return null;
   const key = doc.uri.toString();
   const cached = treeCache.get(key);
@@ -100,7 +107,7 @@ export async function parse(doc: vscode.TextDocument): Promise<Parser.Tree | nul
 
 /** Drop cached parse trees (called when memory pressure or settings change). */
 export function clearCache(): void {
-  for (const entry of treeCache.values()) entry.tree.delete();
+  for (const entry of treeCache.values()) entry.tree?.delete();
   treeCache.clear();
 }
 
@@ -113,7 +120,7 @@ export function clearCache(): void {
  * the prototype and document the limitation. A precise fix would re-encode the
  * line by counting UTF-16 units up to the byte offset.
  */
-export function tsRangeToVsRange(node: Parser.SyntaxNode): vscode.Range {
+export function tsRangeToVsRange(node: TsNode): vscode.Range {
   return new vscode.Range(
     new vscode.Position(node.startPosition.row, node.startPosition.column),
     new vscode.Position(node.endPosition.row, node.endPosition.column),

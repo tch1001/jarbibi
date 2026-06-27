@@ -67,6 +67,11 @@
         "category": "Jarbibi"
       },
       {
+        "command": "jarbibi.showCodeMap",
+        "title": "Jarbibi: Code Map (PoC) — auto-graph that follows your cursor",
+        "category": "Jarbibi"
+      },
+      {
         "command": "jarbibi.diagnoseLsp",
         "title": "Jarbibi: Diagnose LSP at Cursor (probe call hierarchy + symbols)",
         "category": "Jarbibi"
@@ -155,6 +160,6 @@
     "tree-sitter-rust": "^0.24.0",
     "tree-sitter-typescript": "^0.23.2",
     "typescript": "^5.3.0",
-    "web-tree-sitter": "^0.22.6"
+    "web-tree-sitter": "^0.25.9"
   }
 }

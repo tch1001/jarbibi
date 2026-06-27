@@ -11,6 +11,7 @@ import { showCallGraph } from './commands/showCallGraph.js';
 import { showClassHierarchy } from './commands/showClassHierarchy.js';
 import { showTypeRelations } from './commands/showTypeRelations.js';
 import { showSequenceDiagram } from './commands/showSequenceDiagram.js';
+import { showCodeMap } from './commands/showCodeMap.js';
 import { diagnoseLsp } from './commands/diagnoseLsp.js';
 import { viewLayoutCache, clearLayoutCache } from './commands/cacheCommands.js';
 import { LayoutStore } from './storage/LayoutStore.js';
@@ -40,6 +41,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(
       'jarbibi.showSequenceDiagram',
       () => showSequenceDiagram(extensionUri),
+    ),
+    vscode.commands.registerCommand(
+      'jarbibi.showCodeMap',
+      () => showCodeMap(extensionUri),
     ),
     vscode.commands.registerCommand(
       'jarbibi.diagnoseLsp',

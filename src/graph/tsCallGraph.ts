@@ -21,8 +21,8 @@
 // with a different colour so the user can see what they're trusting.
 
 import * as vscode from 'vscode';
-import Parser from 'web-tree-sitter';
 import * as ts from './treeSitterRuntime.js';
+import type { TsNode } from './treeSitterRuntime.js';
 import type { Graph, GraphNode, GraphEdge } from './types.js';
 import { makeNodeId } from './types.js';
 
@@ -113,9 +113,9 @@ async function indexDocument(doc: vscode.TextDocument): Promise<void> {
 interface CallableDef {
   name: string;
   fullPath: string;
-  nameNode: Parser.SyntaxNode;
-  itemNode: Parser.SyntaxNode;
-  bodyNode: Parser.SyntaxNode | null;
+  nameNode: TsNode;
+  itemNode: TsNode;
+  bodyNode: TsNode | null;
 }
 
 /**
@@ -127,16 +127,16 @@ interface CallableDef {
  *   Go:             function_declaration, method_declaration
  *   C/C++:          function_definition
  */
-function findCallableDefinitions(root: Parser.SyntaxNode, languageId: string): CallableDef[] {
+function findCallableDefinitions(root: TsNode, languageId: string): CallableDef[] {
   const out: CallableDef[] = [];
-  const stack: Array<{ node: Parser.SyntaxNode; path: string[] }> = [{ node: root, path: [] }];
+  const stack: Array<{ node: TsNode; path: string[] }> = [{ node: root, path: [] }];
   while (stack.length > 0) {
     const { node, path } = stack.pop()!;
     const type = node.type;
     let containerName: string | null = null;
     let isDefn = false;
-    let nameNode: Parser.SyntaxNode | null = null;
-    let bodyNode: Parser.SyntaxNode | null = null;
+    let nameNode: TsNode | null = null;
+    let bodyNode: TsNode | null = null;
 
     if (languageId === 'rust') {
       if (type === 'function_item') {
@@ -208,9 +208,9 @@ function findCallableDefinitions(root: Parser.SyntaxNode, languageId: string): C
   return out;
 }
 
-function findCppDeclaratorName(declarator: Parser.SyntaxNode): Parser.SyntaxNode | null {
+function findCppDeclaratorName(declarator: TsNode): TsNode | null {
   // Walk through pointer/reference declarators until we hit an identifier or qualified_identifier.
-  let cur: Parser.SyntaxNode | null = declarator;
+  let cur: TsNode | null = declarator;
   while (cur) {
     if (cur.type === 'identifier' || cur.type === 'field_identifier' || cur.type === 'qualified_identifier') {
       return cur;
@@ -231,9 +231,9 @@ interface CallSite {
   range: vscode.Range;
 }
 
-function findCallsIn(bodyNode: Parser.SyntaxNode, languageId: string): CallSite[] {
+function findCallsIn(bodyNode: TsNode, languageId: string): CallSite[] {
   const out: CallSite[] = [];
-  const stack: Parser.SyntaxNode[] = [bodyNode];
+  const stack: TsNode[] = [bodyNode];
   while (stack.length > 0) {
     const n = stack.pop()!;
     if (n.type === 'call_expression') {
@@ -412,7 +412,7 @@ function nodeIdFor(entry: SymbolEntry): string {
   return makeNodeId(entry.uri, entry.selectionRange, entry.name);
 }
 
-async function loadDefnBody(entry: SymbolEntry): Promise<{ bodyNode: Parser.SyntaxNode; languageId: string } | null> {
+async function loadDefnBody(entry: SymbolEntry): Promise<{ bodyNode: TsNode; languageId: string } | null> {
   try {
     const doc = await vscode.workspace.openTextDocument(entry.uri);
     if (!ts.isSupported(doc.languageId)) return null;
