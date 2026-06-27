@@ -45,12 +45,17 @@ export class CodeMapPanel {
     this.disposables.push(
       this.panel.onDidDispose(() => this.dispose()),
       this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m)),
-      vscode.window.onDidChangeActiveTextEditor(() => this.refresh()),
+      vscode.window.onDidChangeActiveTextEditor((ed) => {
+        if (ed && isRealSourceFile(ed.document)) this.refresh();
+      }),
       vscode.workspace.onDidChangeTextDocument((e) => {
+        if (!isRealSourceFile(e.document)) return;
         if (e.document.uri.toString() === this.currentUri?.toString()) this.refresh();
       }),
     );
-    void this.refresh();
+    // Don't refresh yet — wait for the webview to post 'ready'. Otherwise the
+    // first postMessage races the CDN scripts loading and gets dropped.
+    log('codemap', 'panel created; waiting for webview ready');
   }
 
   private async refresh(): Promise<void> {
@@ -111,8 +116,8 @@ export class CodeMapPanel {
         },
       };
       payload.perf.extensionTotalMs = performance.now() - totalT0;
-      const ok = this.panel.webview.postMessage(payload);
-      log('codemap', 'postMessage returned', String(ok));
+      await Promise.resolve(this.panel.webview.postMessage(payload));
+      log('codemap', `posted ${fileMap.nodes.length} nodes / ${fileMap.edges.length} edges`);
     } catch (e) {
       log('codemap', 'refresh outer THREW:', e);
     } finally {
@@ -122,6 +127,15 @@ export class CodeMapPanel {
   }
 
   private async onMessage(msg: any): Promise<void> {
+    if (msg?.kind === 'ready') {
+      log('codemap', 'webview reported ready; triggering first refresh');
+      void this.refresh();
+      return;
+    }
+    if (msg?.kind === 'webviewError') {
+      log('codemap', 'WEBVIEW JS ERROR:', msg.message, msg.stack);
+      return;
+    }
     if (msg?.kind === 'reveal' && typeof msg.nodeId === 'string') {
       // Look up in the most-recent file map; for the PoC we re-extract because
       // we didn't keep the structure around.
@@ -149,6 +163,20 @@ export class CodeMapPanel {
 
 function rangeToJson(r: vscode.Range): { sl: number; sc: number; el: number; ec: number } {
   return { sl: r.start.line, sc: r.start.character, el: r.end.line, ec: r.end.character };
+}
+
+/**
+ * Filter out non-source documents — Output panel, Debug Console, SCM input,
+ * search results, walkthroughs, etc. all show up as "editors" but their URIs
+ * use schemes other than `file:` (or `vscode-remote:` for remote workspaces).
+ *
+ * Without this, opening the Output channel to read jarbibi's own logs causes
+ * an infinite loop: refresh logs → log append fires onDidChangeTextDocument
+ * on the output URI → refresh triggers → ...
+ */
+function isRealSourceFile(doc: vscode.TextDocument): boolean {
+  const scheme = doc.uri.scheme;
+  return scheme === 'file' || scheme === 'vscode-remote' || scheme === 'vscode-vfs';
 }
 
 // ─────────── webview shell ───────────
@@ -202,13 +230,21 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 <script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
+  // Catch any uncaught JS error in the webview and forward to the extension log.
+  window.addEventListener('error', (e) => {
+    try { vscode.postMessage({ kind: 'webviewError', message: e.message, stack: (e.error && e.error.stack) || '' }); } catch {}
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    try { vscode.postMessage({ kind: 'webviewError', message: 'unhandled rejection: ' + ((e.reason && e.reason.message) || e.reason), stack: ((e.reason && e.reason.stack) || '') }); } catch {}
+  });
   // Sanity: confirm Cytoscape actually loaded.
   if (typeof cytoscape !== 'function') {
     document.getElementById('cy').style.display = 'none';
     const u = document.getElementById('unsupp');
     u.style.display = 'block';
     u.style.color = '#f85149';
-    u.textContent = 'Cytoscape did not load. CSP may be blocking https://cdn.jsdelivr.net. Open Help → Toggle Developer Tools and check the Console.';
+    u.textContent = 'Cytoscape did not load. CSP may be blocking https://cdn.jsdelivr.net.';
+    vscode.postMessage({ kind: 'webviewError', message: 'cytoscape global undefined after script load' });
   }
   if (window.cytoscapeDagre) cytoscape.use(window.cytoscapeDagre);
 
@@ -337,6 +373,11 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     // we hide it from the UI; if it ever becomes the bottleneck we can add a
     // round-trip ack timing.
   });
+
+  // Tell the extension we're listening. The 'ready' handshake exists because
+  // the first refresh() ran during constructor — before the webview script
+  // even started — and its postMessage was silently dropped by VS Code.
+  vscode.postMessage({ kind: 'ready' });
 </script>
 </body></html>`;
 }
