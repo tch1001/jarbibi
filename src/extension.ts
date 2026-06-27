@@ -6,6 +6,7 @@
 // — the extension does no work until the user asks for a diagram.
 
 import * as vscode from 'vscode';
+import { setExtensionUri as setTsExtensionUri } from './graph/treeSitterRuntime.js';
 import { showCallGraph } from './commands/showCallGraph.js';
 import { showClassHierarchy } from './commands/showClassHierarchy.js';
 import { showTypeRelations } from './commands/showTypeRelations.js';
@@ -17,6 +18,7 @@ import { LayoutStore } from './storage/LayoutStore.js';
 export function activate(context: vscode.ExtensionContext): void {
   const extensionUri = context.extensionUri;
   const layoutStore = new LayoutStore(context.globalState);
+  setTsExtensionUri(extensionUri);
 
   context.subscriptions.push(
     vscode.commands.registerCommand(

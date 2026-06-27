@@ -127,6 +127,15 @@
           "type": "boolean",
           "default": true,
           "description": "Include callees whose definition is in third-party / vendored code (anything outside the workspace folders). Default true because most call graphs are unreadable without it."
+        },
+        "jarbibi.engine": {
+          "type": "string",
+          "enum": [
+            "tree-sitter",
+            "lsp"
+          ],
+          "default": "tree-sitter",
+          "markdownDescription": "Which engine extracts call graphs from your code.\n\n- **tree-sitter** (default): syntax-only, very fast, parses every supported file in the workspace. Handles path-qualified calls (`Foo::bar()`) confidently. Method calls and generic dispatch are emitted as ambiguous edges (dashed in the diagram) because no name resolution is available.\n- **lsp**: uses your language server (rust-analyzer, clangd, gopls, …). Accurate name + trait resolution, but waits for the server to finish indexing and depends on its quality.\n\nSupported tree-sitter languages: Rust, TypeScript, JavaScript, Python, Go, C, C++. Other languages fall back to LSP automatically."
         }
       }
     }
@@ -141,7 +150,11 @@
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/tree-sitter-wasm": "^0.3.1",
     "esbuild": "^0.20.0",
-    "typescript": "^5.3.0"
+    "tree-sitter-rust": "^0.24.0",
+    "tree-sitter-typescript": "^0.23.2",
+    "typescript": "^5.3.0",
+    "web-tree-sitter": "^0.22.6"
   }
 }
