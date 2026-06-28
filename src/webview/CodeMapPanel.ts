@@ -426,8 +426,11 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   const ROW_HEIGHT = 16;
   const ROW_PAD = 6;
   const NODE_WIDTH = 280;
-  const HEADER_HEIGHT = 22;
+  const HEADER_HEIGHT = 24;            // label band — font-size 12 line-height + top text-margin
   const SECTION_TITLE_HEIGHT = 16;
+  const COMPOUND_PADDING = 8;          // 4px top + 4px bottom inside the compound border
+  const ROW_GAP = 1;                   // 1px between stacked rows
+  const SAFETY_MARGIN = 6;             // small fudge so dagre never crashes neighbours together
 
   const cy = cytoscape({
     container: document.getElementById('cy'),
@@ -758,20 +761,19 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     if (!childIds || childIds.length === 0) return;
     cy.batch(() => {
       const pPos = parent.position();
-      let stackHeight = 0;
-      for (const cid of childIds) {
-        const ch = cy.getElementById(cid);
-        if (!ch || !ch.length) continue;
-        stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
-      }
-      let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
+      const parentH = parent.data('minHeight') || 100;
+      // The label band sits at the top of the parent. Children start
+      // immediately below it. Parent's TOP edge is at pPos.y - parentH/2.
+      // Then: COMPOUND_PADDING + HEADER_HEIGHT down brings us to the first
+      // child's TOP. We position children by their centre (Cytoscape default).
+      let y = pPos.y - parentH / 2 + COMPOUND_PADDING + HEADER_HEIGHT;
       for (const cid of childIds) {
         const child = cy.getElementById(cid);
         if (!child || !child.length) continue;
         const isSection = child.data('role') === 'section';
         const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
         child.position({ x: pPos.x, y: y + h / 2 });
-        y += h + 1;
+        y += h + ROW_GAP;
       }
     });
   }
@@ -839,9 +841,13 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   // re-stack a different set of rows.
   let lastMapPayload = null;
   let lastSeenFile = null;
+  // Set briefly so the next 'map' handler invocation knows it's a soft rebuild
+  // (e.g. from a hide toggle) and shouldn't call cy.fit() — which would reset
+  // the user's pan/zoom every time they hide a row.
+  let suppressFit = false;
   function rebuildAll() {
     if (!lastMapPayload) return;
-    // Synthesize a fresh MessageEvent so the existing handler does the work.
+    suppressFit = true;
     window.dispatchEvent(new MessageEvent('message', { data: lastMapPayload }));
   }
 
@@ -1209,15 +1215,23 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 
       childIdsByParent.set(n.id, childIds);
       // Patch the parent's minHeight now that we know how many rows it has.
-      // Each section is SECTION_TITLE_HEIGHT (16px); each non-section row is
-      // ROW_HEIGHT (16px). 1px gap between rows. Plus the function header
-      // band (HEADER_HEIGHT ~22) on top and some bottom padding.
-      let totalHeight = HEADER_HEIGHT + 8;
+      // The compound's rendered bounding box is:
+      //    COMPOUND_PADDING (top+bottom)
+      //  + HEADER_HEIGHT (label band)
+      //  + Σ child heights
+      //  + (N-1) × ROW_GAP
+      //  + SAFETY_MARGIN
+      // This must be at LEAST as big as the real footprint; if it's smaller,
+      // Cytoscape compound-fit grows the parent past it and dagre has already
+      // placed the neighbour too close, causing overlap.
+      let totalChildHeight = 0;
       for (const cid of childIds) {
         const isSection = cid.indexOf('/sec-') !== -1;
-        totalHeight += (isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
+        totalChildHeight += (isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT);
       }
-      elements[parentElementIndex].data.minHeight = totalHeight;
+      const gaps = Math.max(0, childIds.length - 1) * ROW_GAP;
+      elements[parentElementIndex].data.minHeight =
+        COMPOUND_PADDING + HEADER_HEIGHT + totalChildHeight + gaps + SAFETY_MARGIN;
     }
 
     let eid = 0;
@@ -1247,7 +1261,11 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       .union(cy.edges('edge[kind = "calls"], edge[kind = "has-method"]'));
     cy.layout({
       name: 'dagre', rankDir: 'LR',
-      nodeSep: 60, rankSep: 200,
+      // nodeSep = vertical breathing room between tables in the same column
+      // (LR mode). With accurate minHeight, 20px is comfortable.
+      // rankSep = horizontal column distance — must clear the table width
+      // (NODE_WIDTH=280) plus arrow length.
+      nodeSep: 20, rankSep: 120,
       ranker: 'network-simplex',
       eles: topLevel,
     }).run();
@@ -1269,7 +1287,11 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       });
       for (const parentId of childIdsByParent.keys()) restackParentChildren(parentId);
     }
-    cy.fit(undefined, 30);
+    if (suppressFit) {
+      suppressFit = false;
+    } else {
+      cy.fit(undefined, 30);
+    }
 
     paintStat('s-parse', msg.perf.parseMs);
     paintStat('s-extract', msg.perf.extractMs);
