@@ -326,6 +326,26 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   }
   .btn:hover { background: var(--border); }
   body.panning, body.panning #cy { cursor: grabbing !important; }
+  #select-rect {
+    position: fixed; pointer-events: none; display: none;
+    border: 1px dashed var(--accent);
+    background: rgba(88, 166, 255, 0.08);
+    z-index: 9;
+  }
+  #ctxmenu {
+    position: fixed; display: none; z-index: 1000;
+    background: var(--bg); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 4px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+    min-width: 160px; font-size: 12px; padding: 4px 0;
+  }
+  #ctxmenu .item {
+    padding: 5px 12px; cursor: pointer; display: flex; justify-content: space-between; gap: 12px;
+  }
+  #ctxmenu .item:hover { background: var(--border); }
+  #ctxmenu .item .key { color: var(--muted); font-family: ui-monospace, monospace; }
+  #ctxmenu .item.disabled { color: var(--muted); cursor: default; }
+  #ctxmenu .item.disabled:hover { background: transparent; }
   #layout { display: flex; height: calc(100vh - 30px); }
   #cy { flex: 1 1 auto; min-width: 0; }
   #detail {
@@ -373,6 +393,8 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   <div id="cy"></div>
   <aside id="detail"><div class="placeholder">Click a function to see its local variables.</div></aside>
 </div>
+<div id="select-rect"></div>
+<div id="ctxmenu"></div>
 <div id="unsupp" style="display:none;"></div>
 
 <script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
@@ -547,6 +569,77 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     if (rightPan && e.button === 2) { rightPan = null; document.body.classList.remove('panning'); }
   });
 
+  // ─────────── shift+L-drag → rubber-band multi-select (matches call-graph view) ───────────
+  let rubberBand = null;
+  const RUBBER_BAND_THRESHOLD = 4;
+  const selRectEl = document.getElementById('select-rect');
+  cy.on('tapstart', (e) => {
+    if (e.target !== cy) return;
+    if (e.originalEvent && e.originalEvent.button !== 0) return;
+    if (!e.originalEvent || !e.originalEvent.shiftKey) return;
+    rubberBand = { startX: e.originalEvent.clientX, startY: e.originalEvent.clientY, moved: false };
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!rubberBand) return;
+    const dx = e.clientX - rubberBand.startX;
+    const dy = e.clientY - rubberBand.startY;
+    if (!rubberBand.moved && Math.hypot(dx, dy) < RUBBER_BAND_THRESHOLD) return;
+    rubberBand.moved = true;
+    const x1 = Math.min(rubberBand.startX, e.clientX);
+    const y1 = Math.min(rubberBand.startY, e.clientY);
+    selRectEl.style.display = 'block';
+    selRectEl.style.left = x1 + 'px';
+    selRectEl.style.top = y1 + 'px';
+    selRectEl.style.width = Math.abs(dx) + 'px';
+    selRectEl.style.height = Math.abs(dy) + 'px';
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (!rubberBand) return;
+    selRectEl.style.display = 'none';
+    if (rubberBand.moved) {
+      const cRect = container.getBoundingClientRect();
+      const x1 = Math.min(rubberBand.startX, e.clientX) - cRect.left;
+      const y1 = Math.min(rubberBand.startY, e.clientY) - cRect.top;
+      const x2 = Math.max(rubberBand.startX, e.clientX) - cRect.left;
+      const y2 = Math.max(rubberBand.startY, e.clientY) - cRect.top;
+      // Only select parent compounds (tables + types), not their child rows.
+      cy.nodes('node[role = "table"], node[role = "type"]').forEach((node) => {
+        const rp = node.renderedPosition();
+        if (rp.x >= x1 && rp.x <= x2 && rp.y >= y1 && rp.y <= y2) node.select();
+      });
+    }
+    rubberBand = null;
+  });
+
+  // ─────────── group drag: if user grabs a SELECTED node, drag the whole selection ───────────
+  let groupDragStart = null;
+  cy.on('grab', 'node', (e) => {
+    const n = e.target;
+    if (n.data('role') !== 'table' && n.data('role') !== 'type') { groupDragStart = null; return; }
+    const sel = cy.nodes(':selected');
+    if (sel.length > 1 && sel.contains(n)) {
+      groupDragStart = new Map();
+      sel.forEach((s) => groupDragStart.set(s.id(), { ...s.position() }));
+    } else {
+      groupDragStart = null;
+    }
+  });
+  cy.on('drag', 'node', (e) => {
+    if (!groupDragStart) return;
+    const dragger = e.target;
+    const start = groupDragStart.get(dragger.id());
+    if (!start) return;
+    const dx = dragger.position().x - start.x;
+    const dy = dragger.position().y - start.y;
+    cy.batch(() => {
+      groupDragStart.forEach((p, id) => {
+        if (id === dragger.id()) return;
+        const node = cy.getElementById(id);
+        if (node && node.length) node.position({ x: p.x + dx, y: p.y + dy });
+      });
+    });
+  });
+
   // ─────────── node click → reveal ───────────
   cy.on('tap', 'node', (e) => {
     const n = e.target;
@@ -587,61 +680,122 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   });
 
   // H key while hovering a row → toggle into / out of "hidden calls".
-  window.addEventListener('keydown', (e) => {
-    if (e.key !== 'h' && e.key !== 'H') return;
-    if (!hoveredRowId) return;
-    // Don't fire if user is typing in a text field somewhere.
-    const tag = (document.activeElement && document.activeElement.tagName) || '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-    const row = cy.getElementById(hoveredRowId);
-    if (!row || !row.length) return;
+  // Core hide-toggle, shared by H-key and the right-click menu.
+  function toggleHideRow(rowId) {
+    const row = cy.getElementById(rowId);
+    if (!row || !row.length) return false;
     const hideKey = row.data('hideKey');
-    if (!hideKey) return;  // params / return have no hideKey → not hideable
+    if (!hideKey) return false;
     const parentId = row.parent().first()?.id();
-    if (!parentId) return;
+    if (!parentId) return false;
     let set = hiddenRowKeys.get(parentId);
     if (!set) { set = new Set(); hiddenRowKeys.set(parentId, set); }
     if (set.has(hideKey)) set.delete(hideKey);
     else set.add(hideKey);
-    // Persist to the extension so it survives reloads.
-    vscode.postMessage({
-      kind: 'saveHidden',
-      parentId,
-      hiddenKeys: Array.from(set),
-    });
+    vscode.postMessage({ kind: 'saveHidden', parentId, hiddenKeys: Array.from(set) });
     rebuildAll();
+    return true;
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'h' && e.key !== 'H') return;
+    if (!hoveredRowId) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    toggleHideRow(hoveredRowId);
+  });
+
+  // ─────────── Right-click context menu on rows ───────────
+  const ctxMenu = document.getElementById('ctxmenu');
+  function hideCtxMenu() { ctxMenu.style.display = 'none'; }
+  // Tap on background → close any open menu.
+  cy.on('tap', (e) => { if (e.target === cy) hideCtxMenu(); });
+  window.addEventListener('mousedown', (e) => {
+    // Close if clicking anywhere outside the menu itself.
+    if (!ctxMenu.contains(e.target)) hideCtxMenu();
+  });
+
+  cy.on('cxttap', 'node', (e) => {
+    const n = e.target;
+    if (n.data('role') !== 'row') return;
+    const oe = e.originalEvent;
+    if (!oe) return;
+    const hideKey = n.data('hideKey');
+    const parentId = n.parent().first()?.id();
+    const isHidden = hideKey && parentId && hiddenRowKeys.get(parentId)?.has(hideKey);
+    const hideable = !!hideKey;
+    const label = hideable
+      ? (isHidden ? 'Unhide' : 'Hide')
+      : 'Hide (not hideable)';
+    ctxMenu.innerHTML =
+      '<div class="item' + (hideable ? '' : ' disabled') + '" data-action="hide">' +
+        '<span>' + label + '</span><span class="key">H</span>' +
+      '</div>' +
+      '<div class="item" data-action="reveal"><span>Reveal in editor</span><span class="key">⏎</span></div>';
+    ctxMenu.style.left = oe.clientX + 'px';
+    ctxMenu.style.top = oe.clientY + 'px';
+    ctxMenu.style.display = 'block';
+    const rowId = n.id();
+    for (const it of ctxMenu.querySelectorAll('.item')) {
+      it.addEventListener('click', () => {
+        const act = it.getAttribute('data-action');
+        if (act === 'hide' && hideable) toggleHideRow(rowId);
+        else if (act === 'reveal') {
+          const meta = rowMeta.get(rowId);
+          const pid = meta?.parentId || n.parent().first()?.id();
+          vscode.postMessage({ kind: 'reveal', nodeId: pid, rangeOverride: meta?.range });
+        }
+        hideCtxMenu();
+      });
+    }
   });
 
   // ─────────── drag persistence (only for table / type parents) ───────────
+  function restackParentChildren(parentId) {
+    const parent = cy.getElementById(parentId);
+    if (!parent || !parent.length) return;
+    const childIds = childIdsByParent.get(parentId);
+    if (!childIds || childIds.length === 0) return;
+    cy.batch(() => {
+      const pPos = parent.position();
+      let stackHeight = 0;
+      for (const cid of childIds) {
+        const ch = cy.getElementById(cid);
+        if (!ch || !ch.length) continue;
+        stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
+      }
+      let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
+      for (const cid of childIds) {
+        const child = cy.getElementById(cid);
+        if (!child || !child.length) continue;
+        const isSection = child.data('role') === 'section';
+        const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
+        child.position({ x: pPos.x, y: y + h / 2 });
+        y += h + 1;
+      }
+    });
+  }
+
   cy.on('dragfree', 'node', (e) => {
     const n = e.target;
     const role = n.data('role');
     if (role !== 'table' && role !== 'type') return;
-    vscode.postMessage({ kind: 'savePosition', nodeId: n.id(), position: n.position() });
-    // Re-stack the moved parent's children.
-    const childIds = childIdsByParent.get(n.id());
-    if (childIds && childIds.length > 0) {
-      cy.batch(() => {
-        const pPos = n.position();
-        // Sum the actual row/section heights so we start from the right Y.
-        let stackHeight = 0;
-        for (const cid of childIds) {
-          const ch = cy.getElementById(cid);
-          if (!ch || !ch.length) continue;
-          stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
-        }
-        // Start half-stack above the parent centre, plus header band on top.
-        let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
-        for (const cid of childIds) {
-          const child = cy.getElementById(cid);
-          if (!child || !child.length) continue;
-          const isSection = child.data('role') === 'section';
-          const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
-          child.position({ x: pPos.x, y: y + h / 2 });
-          y += h + 1;
-        }
-      });
+    // Group drag: persist + re-stack EVERY moved parent in the selection.
+    if (groupDragStart) {
+      for (const id of groupDragStart.keys()) {
+        const node = cy.getElementById(id);
+        if (!node || !node.length) continue;
+        const r = node.data('role');
+        if (r !== 'table' && r !== 'type') continue;
+        vscode.postMessage({ kind: 'savePosition', nodeId: id, position: node.position() });
+        restackParentChildren(id);
+      }
+      groupDragStart = null;
+      return;
     }
+    // Single drag: just the moved parent.
+    vscode.postMessage({ kind: 'savePosition', nodeId: n.id(), position: n.position() });
+    restackParentChildren(n.id());
   });
 
   // ─────────── toolbar ───────────
@@ -855,8 +1009,11 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       return;
     }
     if (msg.kind === 'doRelayout') {
-      cy.layout({ name: 'dagre', rankDir: 'LR', nodeSep: 30, rankSep: 80 }).run();
-      cy.fit(undefined, 30);
+      // Re-run the same pipeline as the initial 'map' render. Easiest way: just
+      // dispatch the last map payload back through ourselves so we get fresh
+      // dagre + child re-stacking. That avoids drift between the two layout
+      // codepaths.
+      if (lastMapPayload) rebuildAll();
       return;
     }
     if (msg.kind !== 'map') return;
@@ -1078,77 +1235,39 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     // Programmatic .position() still works on ungrabbed nodes.
     cy.nodes('node[role = "row"], node[role = "section"]').ungrabify();
 
-    // Layout: dagre over the top-level (non-child) nodes. Cytoscape handles
-    // compound layout by sizing parents to fit children automatically — but
-    // we want children stacked vertically, which dagre doesn't do natively
-    // for children. We do that ourselves: after dagre, walk each parent and
-    // place its children in a column below the parent's header.
-    // LR layout: rankSep = horizontal column distance, nodeSep = vertical
-    // distance between nodes in the same column. Generous nodeSep because
-    // table heights vary wildly (a 3-row vs 30-row function are both common).
-    cy.layout({ name: 'dagre', rankDir: 'LR', nodeSep: 60, rankSep: 160,
-                ranker: 'longest-path' }).run();
+    // Toposort DAG layout: run dagre over ONLY parent compounds (tables +
+    // types) and the call/has-method edges. cytoscape-dagre includes any
+    // child nodes if we don't scope, which scatters the layout because the
+    // children have no edges between them. Scoping with eles: keeps dagre
+    // focused on the inter-function structure, giving us the LR-pointing,
+    // toposorted DAG the user wants. Children are positioned manually below.
+    // - 'network-simplex' ranker produces tighter columns than longest-path
+    //   when the call graph has good signal (most workspaces do).
+    const topLevel = cy.nodes('node[role = "table"], node[role = "type"]')
+      .union(cy.edges('edge[kind = "calls"], edge[kind = "has-method"]'));
+    cy.layout({
+      name: 'dagre', rankDir: 'LR',
+      nodeSep: 60, rankSep: 200,
+      ranker: 'network-simplex',
+      eles: topLevel,
+    }).run();
 
-    cy.batch(() => {
-      for (const [parentId, childIds] of childIdsByParent.entries()) {
-        const parent = cy.getElementById(parentId);
-        if (!parent || !parent.length) continue;
-        const pPos = parent.position();
-        // Place children starting just under the header, stacked downward.
-        // Sum the actual row/section heights so we start from the right Y.
-        let stackHeight = 0;
-        for (const cid of childIds) {
-          const ch = cy.getElementById(cid);
-          if (!ch || !ch.length) continue;
-          stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
-        }
-        // Start half-stack above the parent centre, plus header band on top.
-        let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
-        for (const cid of childIds) {
-          const child = cy.getElementById(cid);
-          if (!child || !child.length) continue;
-          const isSection = child.data('role') === 'section';
-          const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
-          child.position({ x: pPos.x, y: y + h / 2 });
-          y += h + 1;
-        }
-      }
-    });
+    // Stack children under each parent (initial layout).
+    for (const parentId of childIdsByParent.keys()) restackParentChildren(parentId);
 
+    // Apply saved positions (parents only), then re-stack their children so
+    // they follow.
     const saved = msg.savedPositions || {};
     if (Object.keys(saved).length > 0) {
       cy.batch(() => {
         for (const id of Object.keys(saved)) {
           const n = cy.getElementById(id);
-          if (n && n.length && n.data('role') === 'table') n.position(saved[id]);
-          if (n && n.length && n.data('role') === 'type')  n.position(saved[id]);
+          if (!n || !n.length) continue;
+          const r = n.data('role');
+          if (r === 'table' || r === 'type') n.position(saved[id]);
         }
       });
-      // After moving parents, re-stack their children.
-      cy.batch(() => {
-        for (const [parentId, childIds] of childIdsByParent.entries()) {
-          const parent = cy.getElementById(parentId);
-          if (!parent || !parent.length) continue;
-          const pPos = parent.position();
-          // Sum the actual row/section heights so we start from the right Y.
-        let stackHeight = 0;
-        for (const cid of childIds) {
-          const ch = cy.getElementById(cid);
-          if (!ch || !ch.length) continue;
-          stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
-        }
-        // Start half-stack above the parent centre, plus header band on top.
-        let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
-          for (const cid of childIds) {
-            const child = cy.getElementById(cid);
-            if (!child || !child.length) continue;
-            const isSection = child.data('role') === 'section';
-            const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
-            child.position({ x: pPos.x, y: y + h / 2 });
-            y += h + 1;
-          }
-        }
-      });
+      for (const parentId of childIdsByParent.keys()) restackParentChildren(parentId);
     }
     cy.fit(undefined, 30);
 
