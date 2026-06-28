@@ -16,6 +16,12 @@ import { buildFileMap, type FileMap, type FileMapNode } from '../graph/tsFileMap
 import { nonce as makeNonce } from './html.js';
 import { LayoutStore } from '../storage/LayoutStore.js';
 import { log } from '../log.js';
+import {
+  writeCodeMapBridge,
+  readHiddenBridge,
+  hiddenJsonGlobPattern,
+  sourceFileForHiddenJson,
+} from '../mcp/mcpBridge.js';
 
 export class CodeMapPanel {
   private static current: CodeMapPanel | undefined;
@@ -93,6 +99,22 @@ export class CodeMapPanel {
           },
         },
       ),
+      // MCP bridge: refresh whenever an LLM writes a new hidden.json that
+      // applies to the file we're currently displaying.
+      (() => {
+        const w = vscode.workspace.createFileSystemWatcher(hiddenJsonGlobPattern());
+        const onChange = (hiddenUri: vscode.Uri) => {
+          const src = sourceFileForHiddenJson(hiddenUri);
+          if (src && src.toString() === this.currentUri?.toString()) {
+            log('mcp', `hidden.json changed for current file → refresh`);
+            void this.refresh();
+          }
+        };
+        w.onDidCreate(onChange);
+        w.onDidChange(onChange);
+        w.onDidDelete(onChange);
+        return w;
+      })(),
     );
     log('codemap', 'panel created; waiting for webview ready');
   }
@@ -170,7 +192,20 @@ export class CodeMapPanel {
 
       const layoutKey = makeLayoutKey(fileMap.uri);
       const savedPositions = this.layoutStore.get(layoutKey);
-      const savedHidden = this.layoutStore.getHidden(layoutKey);
+      // Merge the user's H-key hides (LayoutStore) with anything an LLM has
+      // written via the MCP bridge. Both source-of-truths are unioned.
+      const localHidden = this.layoutStore.getHidden(layoutKey);
+      const mcpHidden = await readHiddenBridge(fileMap.uri);
+      const savedHidden: Record<string, string[]> = {};
+      for (const [pid, keys] of Object.entries(localHidden)) savedHidden[pid] = [...keys];
+      for (const [pid, keys] of mcpHidden) {
+        const merged = new Set([...(savedHidden[pid] ?? []), ...keys]);
+        savedHidden[pid] = [...merged];
+      }
+      // Fire-and-forget export so the LLM can read this file's structure
+      // via the MCP server. Debouncing is handled by the inFlight guard
+      // above — we only get here once per coalesced refresh.
+      void writeCodeMapBridge(fileMap);
 
       const payload = {
         kind: 'map' as const,

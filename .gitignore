@@ -5,3 +5,5 @@ dist/
 .DS_Store
 .vscode-test/
 *.log
+# MCP bridge state — written by the extension at runtime, read by bin/jarbibi-mcp.mjs
+.jarbibi/
