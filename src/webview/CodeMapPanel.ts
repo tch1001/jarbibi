@@ -484,18 +484,23 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       { selector: 'node.hl-cursor', style: {
           'border-color': '#f0883e', 'border-width': 3,
       } },
+      // Default edge — kept dim; specific kinds override.
       { selector: 'edge', style: {
           'width': 1.4, 'line-color': '#484f58',
           'target-arrow-color': '#484f58', 'target-arrow-shape': 'triangle',
-          'curve-style': 'straight', 'arrow-scale': 0.9,
+          'curve-style': 'bezier', 'arrow-scale': 0.9,
       } },
+      // 'has-method' — purple, dashed, drawn between class and its methods.
       { selector: 'edge[kind = "has-method"]', style: {
           'line-color': '#3b82f6', 'target-arrow-color': '#3b82f6',
           'line-style': 'dashed',
       } },
-      { selector: 'edge[kind = "intra-row"]', style: {
-          'line-color': '#30363d', 'target-arrow-color': '#30363d',
-          'curve-style': 'bezier',
+      // 'calls' — in-file function call arrows. Same blue as the intra-call
+      // row text colour so the graph and the row are visually paired.
+      { selector: 'edge[kind = "calls"]', style: {
+          'width': 2.2,
+          'line-color': '#79c0ff', 'target-arrow-color': '#79c0ff',
+          'curve-style': 'bezier', 'arrow-scale': 1.1,
       } },
     ],
     wheelSensitivity: 0.3,
@@ -1066,11 +1071,12 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     cy.elements().remove();
     cy.add(elements);
 
-    // Lock row and section nodes — they should never be draggable independent
-    // of their function parent. Cytoscape's node.lock() prevents drag while
-    // still allowing the position to be set programmatically (which we need
-    // when re-stacking after a parent move).
-    cy.nodes('node[role = "row"], node[role = "section"]').lock();
+    // Make rows + sections un-draggable on their own, but DON'T lock them —
+    // .lock() also makes the parent compound un-draggable in some Cytoscape
+    // builds because clicks pass through children first. .ungrabify() blocks
+    // pointer drag on the child while leaving the parent fully grabbable.
+    // Programmatic .position() still works on ungrabbed nodes.
+    cy.nodes('node[role = "row"], node[role = "section"]').ungrabify();
 
     // Layout: dagre over the top-level (non-child) nodes. Cytoscape handles
     // compound layout by sizing parents to fit children automatically — but
