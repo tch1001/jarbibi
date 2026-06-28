@@ -76,6 +76,10 @@ export interface FileMapEdge {
   from: string;
   to: string;
   kind: 'calls' | 'has-method' | 'has-field';
+  /** For 'calls' edges: the call-site range (where the invocation appears in
+   *  the source). Used by the panel to navigate to the invocation rather than
+   *  the callee's declaration. */
+  site?: vscode.Range;
 }
 
 export interface FileMap {
@@ -111,20 +115,36 @@ export async function buildFileMap(doc: vscode.TextDocument): Promise<FileMap | 
     localNames.add(n.label);
   };
 
-  // Side table: caller id → list of in-file callee names (resolved after walk).
-  const inFileCallMap = new Map<string, string[]>();
+  // Side table: caller id → list of in-file callee {name, site}. Sites are
+  // preserved so the panel can navigate to the invocation rather than the
+  // callee's declaration when a row is clicked.
+  const inFileCallMap = new Map<string, Array<{ name: string; site: vscode.Range }>>();
+  // Deferred has-method edges for Rust impl blocks (the struct definition is
+  // not an AST ancestor of its methods, so ownerStack can't resolve it during
+  // the walk). After the walk we look the type up in nodesByName.
+  const deferredImplMethods: Array<{ typeName: string; methodId: string }> = [];
 
-  walk(tree.rootNode, doc.languageId, register, edges, inFileCallMap, localNames);
+  walk(tree.rootNode, doc.languageId, register, edges, inFileCallMap, localNames, deferredImplMethods);
 
-  // Resolve in-file calls → edges.
+  // Resolve Rust impl-block methods to their owning type → has-method edges.
+  for (const { typeName, methodId } of deferredImplMethods) {
+    const typeMatches = (nodesByName.get(typeName) ?? []).filter((n) => n.kind === 'type');
+    for (const type of typeMatches) {
+      edges.push({ from: type.id, to: methodId, kind: 'has-method' });
+      const method = nodes.find((n) => n.id === methodId);
+      if (method && !method.ownerId) method.ownerId = type.id;
+    }
+  }
+
+  // Resolve in-file calls → edges (with call-site ranges).
   for (const caller of nodes) {
     if (caller.kind !== 'method' && caller.kind !== 'function') continue;
     const calls = inFileCallMap.get(caller.id) ?? [];
-    for (const calleeName of calls) {
+    for (const { name: calleeName, site } of calls) {
       const matches = nodesByName.get(calleeName) ?? [];
       for (const target of matches) {
         if (target.id === caller.id) continue;
-        edges.push({ from: caller.id, to: target.id, kind: 'calls' });
+        edges.push({ from: caller.id, to: target.id, kind: 'calls', site });
       }
     }
   }
@@ -143,8 +163,9 @@ function walk(
   languageId: string,
   register: (n: FileMapNode) => void,
   edges: FileMapEdge[],
-  inFileCallMap: Map<string, string[]>,
+  inFileCallMap: Map<string, Array<{ name: string; site: vscode.Range }>>,
   localNames: Set<string>,
+  deferredImplMethods: Array<{ typeName: string; methodId: string }>,
 ): void {
   // PASS 1: collect all definition NAMES first so we can classify a call as
   // in-file vs external. Without this, listCallees would have to be re-run
@@ -180,8 +201,16 @@ function walk(
       } else if (node.type === 'impl_item') {
         const typeNode = node.childForFieldName('type');
         if (typeNode) {
-          const existing = ownerStack.find((o) => o.label === typeNode.text);
-          if (existing) newOwner = existing;
+          // In Rust, `struct Foo` and `impl Foo` are siblings, so ownerStack
+          // never contains the struct as an ancestor. Mark a placeholder
+          // owner; the real has-method edge is resolved post-walk by name in
+          // deferredImplMethods.
+          newOwner = {
+            id: '__impl__/' + typeNode.text,
+            label: typeNode.text,
+            kind: 'type',
+            range: ts.tsRangeToVsRange(typeNode),
+          };
         }
       } else if (node.type === 'function_item') {
         isCallable = true;
@@ -269,7 +298,15 @@ function walk(
         inFileCallMap.set(callable.id, inFile);
       }
       register(callable);
-      if (owner) edges.push({ from: owner.id, to: callable.id, kind: 'has-method' });
+      if (owner) {
+        if (owner.id.startsWith('__impl__/')) {
+          // Placeholder owner; resolve post-walk by name to the real type.
+          deferredImplMethods.push({ typeName: owner.label, methodId: callable.id });
+          callable.ownerId = undefined;
+        } else {
+          edges.push({ from: owner.id, to: callable.id, kind: 'has-method' });
+        }
+      }
     }
 
     const childOwnerStack = newOwner ? [...ownerStack, newOwner] : ownerStack;
@@ -398,8 +435,8 @@ function classifyCalls(
   body: TsNode,
   languageId: string,
   localNames: Set<string>,
-): { inFile: string[]; externals: ExternalGroup[] } {
-  const inFile: string[] = [];
+): { inFile: Array<{ name: string; site: vscode.Range }>; externals: ExternalGroup[] } {
+  const inFile: Array<{ name: string; site: vscode.Range }> = [];
   const inFileSeen = new Set<string>();
   // groupKey (receiverKind + receiver) → ExternalGroup
   const groups = new Map<string, ExternalGroup>();
@@ -416,17 +453,21 @@ function classifyCalls(
     if (n.type === 'call_expression') {
       const fn = n.childForFieldName('function');
       if (fn) {
-        const callRange = nodeRangePlain(n);
+        const callRange = ts.tsRangeToVsRange(n);
+        const callRangePlain = nodeRangePlain(n);
         const { trailing, receiver, receiverKind } = analyzeCallee(fn);
         if (!trailing) {
           // No name extractable — skip rather than guessing.
         } else if (!receiver && localNames.has(trailing)) {
-          // Bare name + defined in this file → in-file edge.
-          if (!inFileSeen.has(trailing)) { inFileSeen.add(trailing); inFile.push(trailing); }
+          // Bare name + defined in this file → record name + first call site.
+          if (!inFileSeen.has(trailing)) {
+            inFileSeen.add(trailing);
+            inFile.push({ name: trailing, site: callRange });
+          }
         } else {
           // External — bucket under receiver.
           const g = getGroup(receiver, receiverKind);
-          g.calls.push({ name: trailing, range: callRange });
+          g.calls.push({ name: trailing, range: callRangePlain });
         }
       }
     } else if (n.type === 'macro_invocation' && languageId === 'rust') {
@@ -436,13 +477,17 @@ function classifyCalls(
         const parts = text.split('::');
         const trailing = parts.slice(-1)[0]?.trim() ?? text;
         const receiver = parts.length > 1 ? parts.slice(0, -1).join('::') : '';
-        const callRange = nodeRangePlain(n);
+        const callRange = ts.tsRangeToVsRange(n);
+        const callRangePlain = nodeRangePlain(n);
         if (!receiver && localNames.has(trailing)) {
-          if (!inFileSeen.has(trailing)) { inFileSeen.add(trailing); inFile.push(trailing); }
+          if (!inFileSeen.has(trailing)) {
+            inFileSeen.add(trailing);
+            inFile.push({ name: trailing, site: callRange });
+          }
         } else {
           const kind: ExternalGroup['receiverKind'] = receiver ? 'type' : 'free';
           const g = getGroup(receiver || '<macro>', kind);
-          g.calls.push({ name: trailing + '!', range: callRange });
+          g.calls.push({ name: trailing + '!', range: callRangePlain });
         }
       }
     }

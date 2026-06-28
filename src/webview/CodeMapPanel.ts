@@ -57,9 +57,14 @@ export class CodeMapPanel {
     this.disposables.push(
       this.panel.onDidDispose(() => this.dispose()),
       this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m)),
-      // Active editor changed → rebuild against the new file.
+      // Active editor changed → rebuild against the new file. Skip when the
+      // editor we activated is the same file we're already showing (clicking
+      // a row in the panel programmatically focuses that editor, which would
+      // otherwise loop back into a refresh + cy.fit reset).
       vscode.window.onDidChangeActiveTextEditor((ed) => {
-        if (ed && isRealSourceFile(ed.document)) void this.refresh();
+        if (!ed || !isRealSourceFile(ed.document)) return;
+        if (ed.document.uri.toString() === this.currentUri?.toString()) return;
+        void this.refresh();
       }),
       // File edited → rebuild if it's the file we're showing.
       vscode.workspace.onDidChangeTextDocument((e) => {
@@ -179,7 +184,10 @@ export class CodeMapPanel {
           loc: n.loc, signature: n.signature,
           locals: n.locals, externals: n.externals,
         })),
-        edges: fileMap.edges,
+        edges: fileMap.edges.map((e) => ({
+          from: e.from, to: e.to, kind: e.kind,
+          site: e.site ? rangeToJson(e.site) : undefined,
+        })),
         savedPositions,
         savedHidden,
         perf: {
@@ -387,6 +395,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   <span class="stat" id="s-total">TOTAL <span class="v">—</span></span>
   <button class="btn" id="btn-fit" title="Fit graph to viewport">Fit</button>
   <button class="btn" id="btn-reset" title="Re-run dagre layout; drop saved positions">Reset layout</button>
+  <button class="btn" id="btn-detail-toggle" title="Show / hide the right detail panel">Hide details</button>
   <span style="color: var(--muted); font-size: 10px;" title="Press H while hovering a call row to hide / unhide it.">H = hide</span>
 </div>
 <div id="layout">
@@ -503,6 +512,9 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       { selector: 'node[role = "row"][rowKind = "inter-call"]', style: { 'color': '#7ee787' } },
       { selector: 'node[role = "row"][rowKind = "return"]', style: { 'color': '#ffa657' } },
       { selector: 'node[role = "row"][rowKind = "param"]', style: { 'color': '#d2a8ff' } },
+      // Caller rows (incoming calls) — pink/red so the direction is obvious
+      // against the blue outgoing-call rows.
+      { selector: 'node[role = "row"][rowKind = "caller"]', style: { 'color': '#ff7b72' } },
       // Type nodes (struct/enum/trait/class) — simple coloured box.
       { selector: 'node[role = "type"]', style: {
           'shape': 'round-rectangle',
@@ -961,6 +973,18 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   document.getElementById('btn-reset').addEventListener('click', () => {
     vscode.postMessage({ kind: 'resetLayout' });
   });
+  // Right detail panel toggle. Cytoscape canvas needs to know its container
+  // resized, so we kick it with cy.resize() after the style change.
+  const detailEl = document.getElementById('detail');
+  const detailBtn = document.getElementById('btn-detail-toggle');
+  let detailHidden = false;
+  detailBtn.addEventListener('click', () => {
+    detailHidden = !detailHidden;
+    detailEl.style.display = detailHidden ? 'none' : '';
+    detailBtn.textContent = detailHidden ? 'Show details' : 'Hide details';
+    // Defer the resize so the layout reflow has completed.
+    requestAnimationFrame(() => cy.resize());
+  });
 
   // ─────────── stats UI ───────────
   function fmt(ms) {
@@ -997,6 +1021,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   // re-stack a different set of rows.
   let lastMapPayload = null;
   let lastSeenFile = null;
+  // The file URI we have already auto-fit for. Null means the next map should
+  // fit. Reset Layout (mode='fresh') also nulls this so the freshly-laid
+  // graph fills the viewport.
+  let hasFittedForFile = null;
   // Set briefly so the next 'map' handler invocation knows it's a soft rebuild
   // (e.g. from a hide toggle) and shouldn't call cy.fit() — which would reset
   // the user's pan/zoom every time they hide a row.
@@ -1011,6 +1039,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     suppressFit = mode !== 'fresh';
     let payload;
     if (mode === 'fresh') {
+      hasFittedForFile = null;  // force a fit on reset
       payload = { ...lastMapPayload, savedPositions: {} };
     } else {
       const livePositions = { ...(lastMapPayload.savedPositions || {}) };
@@ -1082,6 +1111,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   // Build a 'displayLabel' for an intra-file call row.
   function rowIntraText(targetName) {
     return clipRow('→ ' + targetName + '()');
+  }
+  // Build a 'displayLabel' for an in-file CALLER row (inbound call).
+  function rowCallerText(sourceName) {
+    return clipRow('← ' + sourceName + '()');
   }
   // Inter-file call: "self.db.query()" → "self.db ⤳ query"
   function rowInterText(group, call) {
@@ -1232,6 +1265,24 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     for (const n of msg.nodes) {
       if (n.kind === 'method' || n.kind === 'function') idByName.set(n.label, n.id);
     }
+    // Pre-index intra-call edges so each function can look up its outgoing
+    // calls AND its incoming callers in O(1). The reverse map drives the new
+    // "called by in this file" section.
+    const intraEdgesByFrom = new Map();  // fromId → [{ targetId, targetName, site }]
+    const intraEdgesByTo = new Map();    // toId   → [{ sourceId, sourceName, site }]
+    for (const e of msg.edges) {
+      if (e.kind !== 'calls') continue;
+      const fromNode = msg.nodes.find((x) => x.id === e.from);
+      const toNode = msg.nodes.find((x) => x.id === e.to);
+      if (!intraEdgesByFrom.has(e.from)) intraEdgesByFrom.set(e.from, []);
+      if (!intraEdgesByTo.has(e.to)) intraEdgesByTo.set(e.to, []);
+      intraEdgesByFrom.get(e.from).push({
+        targetId: e.to, targetName: toNode?.label, site: e.site,
+      });
+      intraEdgesByTo.get(e.to).push({
+        sourceId: e.from, sourceName: fromNode?.label, site: e.site,
+      });
+    }
 
     for (const n of msg.nodes) {
       if (n.kind === 'type') {
@@ -1247,17 +1298,27 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       // Function or method → table parent.
       const params = splitParams(n.signature || '');
       const retType = extractReturnType(n.signature || '');
-      // Collect intra calls for this function from msg.edges where from === n.id
-      const intraCalls = msg.edges
-        .filter((e) => e.from === n.id && e.kind === 'calls')
-        .map((e) => {
-          const target = msg.nodes.find((x) => x.id === e.to);
-          return target ? target.label : null;
-        })
-        .filter((x) => x);
+      // Outgoing intra calls (this function → in-file callee) with call sites.
+      // Sorted by line so the rendered order matches the source's flow.
+      const intraEdges = intraEdgesByFrom.get(n.id) || [];
       const intraSeen = new Set();
       const intraDedup = [];
-      for (const t of intraCalls) { if (!intraSeen.has(t)) { intraSeen.add(t); intraDedup.push(t); } }
+      for (const ed of intraEdges) {
+        if (!ed.targetName || intraSeen.has(ed.targetName)) continue;
+        intraSeen.add(ed.targetName);
+        intraDedup.push(ed);
+      }
+      intraDedup.sort((a, b) => (a.site?.sl ?? 0) - (b.site?.sl ?? 0));
+      // Incoming callers (whoever calls this function inside this file).
+      const callerEdges = intraEdgesByTo.get(n.id) || [];
+      const callerSeen = new Set();
+      const callerDedup = [];
+      for (const ed of callerEdges) {
+        if (callerSeen.has(ed.sourceId)) continue;
+        callerSeen.add(ed.sourceId);
+        callerDedup.push(ed);
+      }
+      callerDedup.sort((a, b) => (a.site?.sl ?? 0) - (b.site?.sl ?? 0));
       const externals = n.externals || [];
 
       // Parent table node. We push a placeholder now and patch its min-height
@@ -1328,41 +1389,78 @@ function buildShellHtml(cspSource: string, nonce: string): string {
         addSection('return', 'return', 'return');
         addRow('ret', 'return', retType, null, null);
       }
-      // INTRA-FILE CALLS — separate visible vs hidden via hiddenRowKeys
+      // INTRA-FILE CALLS — separate visible vs hidden via hiddenRowKeys.
+      // Navigation target is the call SITE (the invocation), not the callee's
+      // declaration: ctrl-click in the editor handles the declaration; the
+      // panel gives faster access to the invocation site instead.
       const fileHiddenKeys = hiddenRowKeys.get(n.id) || new Set();
       const visibleIntra = [];
       const hiddenIntra = [];
       let intraIdx = 0;
-      for (const targetName of intraDedup) {
-        const hideKey = 'intra:' + targetName;
-        const item = { idSuffix: 'i' + (intraIdx++), targetName, hideKey };
+      for (const ed of intraDedup) {
+        const hideKey = 'intra:' + ed.targetName;
+        const item = {
+          idSuffix: 'i' + (intraIdx++),
+          targetName: ed.targetName,
+          targetId: ed.targetId,
+          site: ed.site,
+          hideKey,
+        };
         (fileHiddenKeys.has(hideKey) ? hiddenIntra : visibleIntra).push(item);
       }
       if (visibleIntra.length > 0) {
         addSection('intra', 'calls in this file', 'intra');
         for (const it of visibleIntra) {
-          const targetId = idByName.get(it.targetName);
-          const targetNode = currentNodes.find((x) => x.id === targetId);
+          // Nav target: stay on the current function but jump to the
+          // invocation line — that's the row.range field.
           const rowId = addRow(it.idSuffix, 'intra-call', rowIntraText(it.targetName),
-            targetNode?.bodyRange || null, it.hideKey);
-          if (targetId) rowMeta.set(rowId, { parentId: targetId, range: targetNode?.bodyRange });
+            it.site || null, it.hideKey);
+          // The reveal handler expects parentId = the function whose body
+          // contains the site. That is the CURRENT function n.
+          if (it.site) rowMeta.set(rowId, { parentId: n.id, range: it.site });
         }
       }
 
-      // INTER-FILE CALLS (externals)
-      const order = { 'self': 1, 'self-field': 2, 'this': 3, 'this-field': 4, 'type': 5, 'variable': 6, 'free': 7, 'unknown': 8 };
-      const sortedExt = externals.slice().sort((a, b) =>
-        (order[a.receiverKind] || 99) - (order[b.receiverKind] || 99));
+      // CALLED BY IN THIS FILE — incoming intra edges, sorted by line.
+      // Clicking a caller jumps to the invocation site in the caller's body.
+      const visibleCallers = [];
+      const hiddenCallers = [];
+      let callerIdx = 0;
+      for (const ed of callerDedup) {
+        const hideKey = 'caller:' + ed.sourceId;
+        const item = {
+          idSuffix: 'c' + (callerIdx++),
+          sourceName: ed.sourceName,
+          sourceId: ed.sourceId,
+          site: ed.site,
+          hideKey,
+        };
+        (fileHiddenKeys.has(hideKey) ? hiddenCallers : visibleCallers).push(item);
+      }
+      if (visibleCallers.length > 0) {
+        addSection('callers', 'called by in this file', 'callers');
+        for (const it of visibleCallers) {
+          const rowId = addRow(it.idSuffix, 'caller', rowCallerText(it.sourceName),
+            it.site || null, it.hideKey);
+          // Navigation: jump to the invocation site INSIDE the caller's body.
+          if (it.site) rowMeta.set(rowId, { parentId: it.sourceId, range: it.site });
+        }
+      }
+
+      // INTER-FILE CALLS (externals) — flattened and ordered by source line so
+      // the rendered flow matches the function body.
       const visibleInter = [];
       const hiddenInter = [];
       let interIdx = 0;
-      for (const g of sortedExt) {
+      for (const g of externals) {
         for (const c of g.calls) {
           const hideKey = 'inter:' + (g.receiver || '') + '::' + c.name;
           const item = { idSuffix: 'x' + (interIdx++), group: g, call: c, hideKey };
           (fileHiddenKeys.has(hideKey) ? hiddenInter : visibleInter).push(item);
         }
       }
+      visibleInter.sort((a, b) => (a.call.range?.sl ?? 0) - (b.call.range?.sl ?? 0));
+      hiddenInter.sort((a, b) => (a.call.range?.sl ?? 0) - (b.call.range?.sl ?? 0));
       if (visibleInter.length > 0) {
         addSection('inter', 'calls outside this file', 'inter');
         for (const it of visibleInter) {
@@ -1371,22 +1469,25 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       }
 
       // HIDDEN CALLS — collapsible section, only shown if anything hidden.
-      if (hiddenIntra.length + hiddenInter.length > 0) {
-        const secId = addSection('hidden', '▸ hidden calls (' + (hiddenIntra.length + hiddenInter.length) + ')', 'hidden');
+      const totalHidden = hiddenIntra.length + hiddenInter.length + hiddenCallers.length;
+      if (totalHidden > 0) {
+        const secId = addSection('hidden', '▸ hidden calls (' + totalHidden + ')', 'hidden');
         const expanded = expandedHiddenSections.has(secId);
         if (expanded) {
-          // Update the section label to ▾ since it's open.
           const idx = elements.findIndex((el) => el.data && el.data.id === secId);
-          if (idx >= 0) elements[idx].data.displayLabel = '▾ hidden calls (' + (hiddenIntra.length + hiddenInter.length) + ')';
+          if (idx >= 0) elements[idx].data.displayLabel = '▾ hidden calls (' + totalHidden + ')';
           for (const it of hiddenIntra) {
-            const targetId = idByName.get(it.targetName);
-            const targetNode = currentNodes.find((x) => x.id === targetId);
             const rowId = addRow(it.idSuffix + '-h', 'intra-call', rowIntraText(it.targetName),
-              targetNode?.bodyRange || null, it.hideKey);
-            if (targetId) rowMeta.set(rowId, { parentId: targetId, range: targetNode?.bodyRange });
+              it.site || null, it.hideKey);
+            if (it.site) rowMeta.set(rowId, { parentId: n.id, range: it.site });
           }
           for (const it of hiddenInter) {
             addRow(it.idSuffix + '-h', 'inter-call', rowInterText(it.group, it.call), it.call.range, it.hideKey);
+          }
+          for (const it of hiddenCallers) {
+            const rowId = addRow(it.idSuffix + '-h', 'caller', rowCallerText(it.sourceName),
+              it.site || null, it.hideKey);
+            if (it.site) rowMeta.set(rowId, { parentId: it.sourceId, range: it.site });
           }
         }
       }
@@ -1573,10 +1674,14 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       });
       for (const parentId of childIdsByParent.keys()) restackParentChildren(parentId);
     }
+    // Auto-fit only on the FIRST map for a given file (or after Reset
+    // Layout). Subsequent rebuilds — text edits, hide toggles, hidden-section
+    // toggles, panel reveals — preserve the user's pan/zoom.
     if (suppressFit) {
       suppressFit = false;
-    } else {
+    } else if (hasFittedForFile !== msg.file) {
       cy.fit(undefined, 30);
+      hasFittedForFile = msg.file;
     }
 
     paintStat('s-parse', msg.perf.parseMs);
