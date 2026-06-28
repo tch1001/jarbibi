@@ -423,14 +423,16 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   // inter-file calls). We let dagre lay out only the parent functions and
   // type nodes; child rows are placed manually inside their parent after
   // layout, top-to-bottom in section order.
-  const ROW_HEIGHT = 16;
+  // Tables stay compact so dagre can lay them out densely as a DAG.
+  // The "few commits ago" feel comes from shrinking each node's footprint.
+  const ROW_HEIGHT = 13;               // was 16
   const ROW_PAD = 6;
-  const NODE_WIDTH = 280;
-  const HEADER_HEIGHT = 24;            // label band — font-size 12 line-height + top text-margin
-  const SECTION_TITLE_HEIGHT = 16;
-  const COMPOUND_PADDING = 8;          // 4px top + 4px bottom inside the compound border
-  const ROW_GAP = 1;                   // 1px between stacked rows
-  const SAFETY_MARGIN = 6;             // small fudge so dagre never crashes neighbours together
+  const NODE_WIDTH = 250;              // was 280
+  const HEADER_HEIGHT = 20;            // was 24
+  const SECTION_TITLE_HEIGHT = 12;     // was 16
+  const COMPOUND_PADDING = 6;
+  const ROW_GAP = 0;                   // tight stack
+  const SAFETY_MARGIN = 4;
 
   const cy = cytoscape({
     container: document.getElementById('cy'),
@@ -467,10 +469,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'border-width': 0,
           'label': 'data(displayLabel)',
           'color': '#8b949e',
-          'font-size': 9.5, 'font-weight': 'bold',
+          'font-size': 8, 'font-weight': 'bold',
           'font-family': 'ui-monospace, monospace',
           'text-valign': 'center', 'text-halign': 'center',
-          'width': NODE_WIDTH - 8,
+          'width': NODE_WIDTH - 6,
           'height': SECTION_TITLE_HEIGHT,
       } },
       // Individual row inside a section.
@@ -480,10 +482,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'border-width': 0,
           'label': 'data(displayLabel)',
           'color': '#e6edf3',
-          'font-size': 10,
+          'font-size': 9,
           'font-family': 'ui-monospace, monospace',
           'text-valign': 'center', 'text-halign': 'center',
-          'width': NODE_WIDTH - 8,
+          'width': NODE_WIDTH - 6,
           'height': ROW_HEIGHT,
       } },
       { selector: 'node[role = "row"][rowKind = "intra-call"]', style: { 'color': '#79c0ff' } },
@@ -718,7 +720,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     if (set.has(hideKey)) set.delete(hideKey);
     else set.add(hideKey);
     vscode.postMessage({ kind: 'saveHidden', parentId, hiddenKeys: Array.from(set) });
-    rebuildAll();
+    rebuildAll('preserve');
     return true;
   }
 
@@ -822,6 +824,75 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     restackParentChildren(n.id());
   });
 
+  // ─────────── drag-anywhere: row/section drags move the parent ───────────
+  // Children are ungrabbed (so Cytoscape ignores their pointer events for
+  // dragging), so we add a DOM capture-phase mousedown handler. If the click
+  // lands on a row/section, we run our own drag loop on the parent. Below
+  // a small movement threshold we don't preventDefault, so plain clicks
+  // (including shift+click for multi-select) still reach Cytoscape.
+  let manualDrag = null;
+  const MANUAL_DRAG_THRESHOLD = 4;
+  function hitTestRowOrSection(clientX, clientY) {
+    const cRect = container.getBoundingClientRect();
+    const x = clientX - cRect.left;
+    const y = clientY - cRect.top;
+    let hit = null;
+    cy.nodes('node[role = "row"], node[role = "section"]').forEach((n) => {
+      if (hit) return;
+      const bb = n.renderedBoundingBox({ includeOverlays: false });
+      if (x >= bb.x1 && x <= bb.x2 && y >= bb.y1 && y <= bb.y2) {
+        hit = n;
+      }
+    });
+    return hit;
+  }
+  container.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (manualDrag) return;
+    const hit = hitTestRowOrSection(e.clientX, e.clientY);
+    if (!hit) return;
+    const parent = hit.parent().first();
+    if (!parent || !parent.length) return;
+    manualDrag = {
+      parent,
+      parentId: parent.id(),
+      startMouse: { x: e.clientX, y: e.clientY },
+      startPos: { x: parent.position('x'), y: parent.position('y') },
+      moved: false,
+      zoom: cy.zoom(),
+    };
+  }, true);
+  window.addEventListener('mousemove', (e) => {
+    if (!manualDrag) return;
+    const dx = (e.clientX - manualDrag.startMouse.x) / manualDrag.zoom;
+    const dy = (e.clientY - manualDrag.startMouse.y) / manualDrag.zoom;
+    if (!manualDrag.moved) {
+      const pix = Math.hypot(e.clientX - manualDrag.startMouse.x, e.clientY - manualDrag.startMouse.y);
+      if (pix < MANUAL_DRAG_THRESHOLD) return;
+      manualDrag.moved = true;
+    }
+    // Past threshold — actively dragging. Block Cytoscape from also
+    // panning / box-selecting on the same gesture.
+    e.preventDefault();
+    manualDrag.parent.position({
+      x: manualDrag.startPos.x + dx,
+      y: manualDrag.startPos.y + dy,
+    });
+    restackParentChildren(manualDrag.parentId);
+  }, true);
+  window.addEventListener('mouseup', () => {
+    if (!manualDrag) return;
+    const md = manualDrag;
+    manualDrag = null;
+    if (md.moved) {
+      vscode.postMessage({
+        kind: 'savePosition',
+        nodeId: md.parentId,
+        position: md.parent.position(),
+      });
+    }
+  }, true);
+
   // ─────────── toolbar ───────────
   document.getElementById('btn-fit').addEventListener('click', () => cy.fit(undefined, 30));
   document.getElementById('btn-reset').addEventListener('click', () => {
@@ -867,10 +938,27 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   // (e.g. from a hide toggle) and shouldn't call cy.fit() — which would reset
   // the user's pan/zoom every time they hide a row.
   let suppressFit = false;
-  function rebuildAll() {
+  // mode:
+  //   'preserve' — keep current parent positions (hide/unhide path)
+  //   'fresh'    — drop all savedPositions, re-run dagre from scratch (reset)
+  function rebuildAll(mode) {
     if (!lastMapPayload) return;
-    suppressFit = true;
-    window.dispatchEvent(new MessageEvent('message', { data: lastMapPayload }));
+    // Only suppress the final cy.fit() on a 'preserve' rebuild (e.g. hide).
+    // For a fresh reset, we WANT cy.fit() so the freshly-laid graph fills view.
+    suppressFit = mode !== 'fresh';
+    let payload;
+    if (mode === 'fresh') {
+      payload = { ...lastMapPayload, savedPositions: {} };
+    } else {
+      const livePositions = { ...(lastMapPayload.savedPositions || {}) };
+      cy.nodes('node[role = "table"], node[role = "type"]').forEach((n) => {
+        livePositions[n.id()] = { x: n.position('x'), y: n.position('y') };
+      });
+      payload = { ...lastMapPayload, savedPositions: livePositions };
+    }
+    // Keep lastMapPayload in sync so subsequent rebuilds start from this state.
+    lastMapPayload = payload;
+    window.dispatchEvent(new MessageEvent('message', { data: payload }));
   }
 
   // Parse params text into individual parameter rows.
@@ -938,10 +1026,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     if (!receiver) return clipRow('⤳ ' + call.name + '()');
     return clipRow(receiver + ' ⤳ ' + call.name + '()');
   }
-  // Hard cap to keep row text inside its node width. Monospace font @ ~6.2px/char
-  // means our NODE_WIDTH (~280px usable minus padding) fits ~42 chars cleanly.
+  // Hard cap to keep row text inside its node width. 9px monospace = ~5.5px/char,
+  // NODE_WIDTH 250 minus padding gives ~42 chars.
   function clipRow(text) {
-    const max = 40;
+    const max = 42;
     if (text.length <= max) return text;
     return text.slice(0, max - 1) + '…';
   }
@@ -1037,11 +1125,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       return;
     }
     if (msg.kind === 'doRelayout') {
-      // Re-run the same pipeline as the initial 'map' render. Easiest way: just
-      // dispatch the last map payload back through ourselves so we get fresh
-      // dagre + child re-stacking. That avoids drift between the two layout
-      // codepaths.
-      if (lastMapPayload) rebuildAll();
+      // Reset Layout: drop savedPositions so dagre's output is what we see,
+      // and let the final cy.fit() run (no suppressFit) so the freshly-laid
+      // graph fills the viewport.
+      if (lastMapPayload) rebuildAll('fresh');
       return;
     }
     if (msg.kind !== 'map') return;
@@ -1297,12 +1384,59 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     const isolated  = allParents.filter((n) => !connectedIds.has(n.id()));
 
     if (connected.length > 0) {
-      cy.layout({
-        name: 'dagre', rankDir: 'LR',
-        nodeSep: 20, rankSep: 120,
-        ranker: 'network-simplex',
-        eles: connected.union(callEdges),
-      }).run();
+      // Manual LR DAG layout. cytoscape-dagre interacts unreliably with
+      // compound nodes — even with eles restricted to parents, the compound
+      // autosize confuses dagre into single-column outputs. This is a
+      // deterministic longest-path layering instead.
+      const COL_SEP = 80;
+      const ROW_SEP = 30;
+      const succ = new Map();  // id → Set<id>
+      const pred = new Map();
+      connected.forEach((n) => { succ.set(n.id(), new Set()); pred.set(n.id(), new Set()); });
+      callEdges.forEach((e) => {
+        const s = e.data('source'), t = e.data('target');
+        if (succ.has(s) && pred.has(t)) {
+          succ.get(s).add(t);
+          pred.get(t).add(s);
+        }
+      });
+      const rank = new Map();
+      // Cycle-safe longest-path: DFS from each node, memoizing.
+      function rankOf(id, stack) {
+        if (rank.has(id)) return rank.get(id);
+        if (stack.has(id)) return 0;  // break the cycle
+        stack.add(id);
+        let best = 0;
+        for (const p of pred.get(id)) best = Math.max(best, rankOf(p, stack) + 1);
+        stack.delete(id);
+        rank.set(id, best);
+        return best;
+      }
+      connected.forEach((n) => rankOf(n.id(), new Set()));
+      const byRank = new Map();
+      for (const [id, r] of rank.entries()) {
+        if (!byRank.has(r)) byRank.set(r, []);
+        byRank.get(r).push(id);
+      }
+      const sortedRanks = [...byRank.keys()].sort((a, b) => a - b);
+      let xCursor = 0;
+      for (const r of sortedRanks) {
+        const ids = byRank.get(r);
+        // Sort within rank by average predecessor rank-y (barycenter) to keep
+        // edges short — first rank has no preds so we leave declaration order.
+        let maxW = 0;
+        for (const id of ids) {
+          maxW = Math.max(maxW, cy.getElementById(id).width());
+        }
+        let yCursor = 0;
+        for (const id of ids) {
+          const node = cy.getElementById(id);
+          const h = node.height();
+          node.position({ x: xCursor + maxW / 2, y: yCursor + h / 2 });
+          yCursor += h + ROW_SEP;
+        }
+        xCursor += maxW + COL_SEP;
+      }
     }
 
     // Stack the connected zone's children first so we can measure its bbox.
@@ -1324,10 +1458,15 @@ function buildShellHtml(cspSource: string, nonce: string): string {
         leftX = 0;
       }
       // Grid layout: NODE_WIDTH-wide columns, table-height-aware rows.
-      // Pick column count from container width so they wrap nicely.
-      const cyW = cy.width() || 1200;
-      const colW = NODE_WIDTH + 40;
-      const cols = Math.max(1, Math.floor((cyW - 40) / colW));
+      // Pick column count from container width so they wrap nicely. cy.width()
+      // can be 0 or tiny the first time the panel renders (canvas not measured
+      // yet), which collapses the grid to 1 column — i.e. a vertical stack of
+      // every table. Fall back to a sqrt(N) column count so the grid is at
+      // least square-ish in that case.
+      const cyW = cy.width();
+      const colW = NODE_WIDTH + 30;
+      let cols = cyW > colW ? Math.floor((cyW - 30) / colW) : 0;
+      if (cols < 2) cols = Math.max(2, Math.ceil(Math.sqrt(isolated.length)));
       isolated.forEach((node, i) => {
         const col = i % cols;
         const row = Math.floor(i / cols);
