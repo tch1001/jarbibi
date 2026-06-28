@@ -8,6 +8,10 @@ export type LayoutMap = Record<string /* nodeId */, NodePosition>;
 
 const STATE_PREFIX = 'jarbibi.layout.';
 const INDEX_KEY = 'jarbibi.layout.__index__';
+const HIDDEN_PREFIX = 'jarbibi.hidden.';
+
+/** Map from parent node id → list of stable hide keys (hideKey strings). */
+export type HiddenMap = Record<string /* parentId */, string[]>;
 
 export class LayoutStore {
   constructor(private readonly state: vscode.Memento) {}
@@ -33,6 +37,20 @@ export class LayoutStore {
     await this.state.update(STATE_PREFIX + graphKey, undefined);
     const idx = this.state.get<string[]>(INDEX_KEY) ?? [];
     await this.state.update(INDEX_KEY, idx.filter((k) => k !== graphKey));
+  }
+
+  // ─── Hidden-rows store (used by Code Map) ───
+  getHidden(graphKey: string): HiddenMap {
+    return this.state.get<HiddenMap>(HIDDEN_PREFIX + graphKey) ?? {};
+  }
+  async setHiddenForParent(graphKey: string, parentId: string, hideKeys: string[]): Promise<void> {
+    const current = this.getHidden(graphKey);
+    if (hideKeys.length === 0) delete current[parentId];
+    else current[parentId] = hideKeys;
+    await this.state.update(HIDDEN_PREFIX + graphKey, current);
+  }
+  async clearHidden(graphKey: string): Promise<void> {
+    await this.state.update(HIDDEN_PREFIX + graphKey, undefined);
   }
 
   async clearAll(): Promise<void> {

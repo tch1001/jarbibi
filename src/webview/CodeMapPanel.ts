@@ -165,6 +165,7 @@ export class CodeMapPanel {
 
       const layoutKey = makeLayoutKey(fileMap.uri);
       const savedPositions = this.layoutStore.get(layoutKey);
+      const savedHidden = this.layoutStore.getHidden(layoutKey);
 
       const payload = {
         kind: 'map' as const,
@@ -180,6 +181,7 @@ export class CodeMapPanel {
         })),
         edges: fileMap.edges,
         savedPositions,
+        savedHidden,
         perf: {
           parseMs: fileMap.perf.parseMs,
           extractMs: fileMap.perf.extractMs,
@@ -221,6 +223,11 @@ export class CodeMapPanel {
       await this.layoutStore.delete(key);
       // Tell the webview to re-run the auto-layout.
       void this.panel.webview.postMessage({ kind: 'doRelayout' });
+      return;
+    }
+    if (msg?.kind === 'saveHidden' && msg.parentId && Array.isArray(msg.hiddenKeys) && this.currentUri) {
+      const key = makeLayoutKey(this.currentUri);
+      await this.layoutStore.setHiddenForParent(key, msg.parentId, msg.hiddenKeys);
       return;
     }
   }
@@ -360,6 +367,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   <span class="stat" id="s-total">TOTAL <span class="v">—</span></span>
   <button class="btn" id="btn-fit" title="Fit graph to viewport">Fit</button>
   <button class="btn" id="btn-reset" title="Re-run dagre layout; drop saved positions">Reset layout</button>
+  <span style="color: var(--muted); font-size: 10px;" title="Press H while hovering a call row to hide / unhide it.">H = hide</span>
 </div>
 <div id="layout">
   <div id="cy"></div>
@@ -418,6 +426,11 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'padding': 4,
       } },
       // Section title row (params / returns / calls / externals).
+      // text-halign: center positions the text *inside* the box's width;
+      // text-halign: left places the anchor at the left EDGE and the text
+      // overflows past the node visually (Cytoscape doesn't clip). We center
+      // and add a left-margin via text-margin-x for indent, plus truncate
+      // labels in JS at NODE_WIDTH-friendly character count.
       { selector: 'node[role = "section"]', style: {
           'shape': 'rectangle',
           'background-color': '#161b22',
@@ -426,8 +439,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'color': '#8b949e',
           'font-size': 9.5, 'font-weight': 'bold',
           'font-family': 'ui-monospace, monospace',
-          'text-valign': 'center', 'text-halign': 'left',
-          'text-margin-x': 6,
+          'text-valign': 'center', 'text-halign': 'center',
           'width': NODE_WIDTH - 8,
           'height': SECTION_TITLE_HEIGHT,
       } },
@@ -440,8 +452,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'color': '#e6edf3',
           'font-size': 10,
           'font-family': 'ui-monospace, monospace',
-          'text-valign': 'center', 'text-halign': 'left',
-          'text-margin-x': 12,
+          'text-valign': 'center', 'text-halign': 'center',
           'width': NODE_WIDTH - 8,
           'height': ROW_HEIGHT,
       } },
@@ -530,9 +541,17 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   cy.on('tap', 'node', (e) => {
     const n = e.target;
     const role = n.data('role');
+    if (role === 'section') {
+      // Only the "hidden" section is interactive — clicking toggles whether
+      // its rows are visible inside the parent's stack.
+      if (n.data('sectionKind') === 'hidden') {
+        if (expandedHiddenSections.has(n.id())) expandedHiddenSections.delete(n.id());
+        else expandedHiddenSections.add(n.id());
+        rebuildAll();
+      }
+      return;
+    }
     if (role === 'row') {
-      // Clicking a row reveals its specific range (param/return have none, so
-      // those just open the function header).
       const meta = rowMeta.get(n.id());
       const parentId = meta?.parentId || n.parent().first()?.id();
       vscode.postMessage({
@@ -547,6 +566,40 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       vscode.postMessage({ kind: 'reveal', nodeId: n.id() });
       showDetailFor(n.id());
     }
+  });
+
+  // Track which row the mouse is over so the H key knows the target.
+  cy.on('mouseover', 'node', (e) => {
+    if (e.target.data('role') === 'row') hoveredRowId = e.target.id();
+  });
+  cy.on('mouseout', 'node', (e) => {
+    if (hoveredRowId === e.target.id()) hoveredRowId = null;
+  });
+
+  // H key while hovering a row → toggle into / out of "hidden calls".
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'h' && e.key !== 'H') return;
+    if (!hoveredRowId) return;
+    // Don't fire if user is typing in a text field somewhere.
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    const row = cy.getElementById(hoveredRowId);
+    if (!row || !row.length) return;
+    const hideKey = row.data('hideKey');
+    if (!hideKey) return;  // params / return have no hideKey → not hideable
+    const parentId = row.parent().first()?.id();
+    if (!parentId) return;
+    let set = hiddenRowKeys.get(parentId);
+    if (!set) { set = new Set(); hiddenRowKeys.set(parentId, set); }
+    if (set.has(hideKey)) set.delete(hideKey);
+    else set.add(hideKey);
+    // Persist to the extension so it survives reloads.
+    vscode.postMessage({
+      kind: 'saveHidden',
+      parentId,
+      hiddenKeys: Array.from(set),
+    });
+    rebuildAll();
   });
 
   // ─────────── drag persistence (only for table / type parents) ───────────
@@ -597,15 +650,28 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   }
 
   // ─────────── data + per-row index ───────────
-  // currentNodes is the raw FileMapNode payload from the extension.
-  // tableNodeIds maps each function's main id (the "table" parent) to the
-  // list of child row ids in vertical order, used for manual stacking.
   let currentNodes = [];
   const childIdsByParent = new Map();
-  // rowId → { parentId, range } so clicking a row reveals the exact code site.
   const rowMeta = new Map();
-  // parentId (function node) → its current bounding-box position.
   const tableHeightCache = new Map();
+  // Hide state: parentId (function node id) → Set<hideKey>. hideKey is a
+  // stable string (e.g. "inter:self.db::query") that survives re-parses
+  // because it's derived from the call's textual identity, not its row id.
+  const hiddenRowKeys = new Map();
+  // Hidden-calls section ids that the user has expanded to peek inside.
+  const expandedHiddenSections = new Set();
+  // The node id currently being hovered in the GRAPH (for the H-key target).
+  let hoveredRowId = null;
+  // Last map payload from the extension — re-used by rebuildAll() on hide
+  // toggles so we don't have to round-trip through the extension just to
+  // re-stack a different set of rows.
+  let lastMapPayload = null;
+  let lastSeenFile = null;
+  function rebuildAll() {
+    if (!lastMapPayload) return;
+    // Synthesize a fresh MessageEvent so the existing handler does the work.
+    window.dispatchEvent(new MessageEvent('message', { data: lastMapPayload }));
+  }
 
   // Parse params text into individual parameter rows.
   // Rust: "(a: T1, b: T2)"  → ["a: T1", "b: T2"]
@@ -663,14 +729,21 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   }
 
   // Build a 'displayLabel' for an intra-file call row.
-  function rowIntraText(targetName, callerName) {
-    return '→ ' + targetName + '()';
+  function rowIntraText(targetName) {
+    return clipRow('→ ' + targetName + '()');
   }
   // Inter-file call: "self.db.query()" → "self.db ⤳ query"
   function rowInterText(group, call) {
     const receiver = group.receiver || (group.receiverKind === 'free' ? '' : '?');
-    if (!receiver) return '⤳ ' + call.name + '()';
-    return receiver + ' ⤳ ' + call.name + '()';
+    if (!receiver) return clipRow('⤳ ' + call.name + '()');
+    return clipRow(receiver + ' ⤳ ' + call.name + '()');
+  }
+  // Hard cap to keep row text inside its node width. Monospace font @ ~6.2px/char
+  // means our NODE_WIDTH (~280px usable minus padding) fits ~42 chars cleanly.
+  function clipRow(text) {
+    const max = 40;
+    if (text.length <= max) return text;
+    return text.slice(0, max - 1) + '…';
   }
 
   function showDetailFor(nodeId) {
@@ -770,6 +843,9 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     }
     if (msg.kind !== 'map') return;
 
+    // Stash for rebuildAll() — used by H-key hide/show without re-extracting.
+    lastMapPayload = msg;
+
     document.getElementById('cy').style.display = '';
     document.getElementById('detail').style.display = '';
     document.getElementById('unsupp').style.display = 'none';
@@ -777,6 +853,19 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 
     const recvT = performance.now();
     currentNodes = msg.nodes;
+
+    // Apply saved hidden state from extension. We track the file URI; the
+    // first time we see a given file, replace; subsequent rebuilds keep our
+    // in-memory state (which already reflects user H-toggles).
+    if (lastSeenFile !== msg.file) {
+      lastSeenFile = msg.file;
+      hiddenRowKeys.clear();
+      if (msg.savedHidden) {
+        for (const parentId of Object.keys(msg.savedHidden)) {
+          hiddenRowKeys.set(parentId, new Set(msg.savedHidden[parentId]));
+        }
+      }
+    }
 
     // Build elements: types stay simple, functions become compound parents
     // with child rows for params / return / intra calls / inter calls.
@@ -830,61 +919,110 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       });
 
       const childIds = [];
-      const addRow = (idSuffix, rowKind, label, range) => {
+      // Per-row record kept ALONGSIDE the element so we can re-stack after
+      // hide toggles without rebuilding the whole graph.
+      // { rowId, secId, kind: 'section'|'row', rowKind, label, range, hideKey }
+      const rowSpecs = [];
+
+      const sectionExpanded = new Map(); // secId → bool
+
+      const addRow = (idSuffix, rowKind, label, range, hideKey) => {
         const rowId = n.id + '/' + idSuffix;
         elements.push({
           data: {
             id: rowId, parent: n.id, role: 'row',
             rowKind, displayLabel: label,
+            hideKey: hideKey || '',
           },
         });
         childIds.push(rowId);
+        rowSpecs.push({ id: rowId, kind: 'row', rowKind, label, range, hideKey });
         if (range) rowMeta.set(rowId, { parentId: n.id, range });
+        return rowId;
       };
-      const addSection = (idSuffix, label) => {
+      const addSection = (idSuffix, label, sectionKind) => {
         const secId = n.id + '/sec-' + idSuffix;
         elements.push({
           data: {
             id: secId, parent: n.id, role: 'section',
-            displayLabel: label,
+            displayLabel: label, sectionKind: sectionKind || idSuffix,
           },
         });
         childIds.push(secId);
+        rowSpecs.push({ id: secId, kind: 'section', sectionKind: sectionKind || idSuffix, label });
+        return secId;
       };
 
       // PARAMS
       if (params.length > 0) {
-        addSection('params', 'params');
+        addSection('params', 'params', 'params');
         let pi = 0;
-        for (const p of params) addRow('p' + (pi++), 'param', p, null);
+        for (const p of params) addRow('p' + (pi++), 'param', p, null, null);
       }
       // RETURN
       if (retType) {
-        addSection('return', 'return');
-        addRow('ret', 'return', retType, null);
+        addSection('return', 'return', 'return');
+        addRow('ret', 'return', retType, null, null);
       }
-      // INTRA-FILE CALLS
-      if (intraDedup.length > 0) {
-        addSection('intra', 'calls in this file');
-        let ii = 0;
-        for (const targetName of intraDedup) {
-          // For intra rows the click target is the called function's body.
-          const targetId = idByName.get(targetName);
+      // INTRA-FILE CALLS — separate visible vs hidden via hiddenRowKeys
+      const fileHiddenKeys = hiddenRowKeys.get(n.id) || new Set();
+      const visibleIntra = [];
+      const hiddenIntra = [];
+      let intraIdx = 0;
+      for (const targetName of intraDedup) {
+        const hideKey = 'intra:' + targetName;
+        const item = { idSuffix: 'i' + (intraIdx++), targetName, hideKey };
+        (fileHiddenKeys.has(hideKey) ? hiddenIntra : visibleIntra).push(item);
+      }
+      if (visibleIntra.length > 0) {
+        addSection('intra', 'calls in this file', 'intra');
+        for (const it of visibleIntra) {
+          const targetId = idByName.get(it.targetName);
           const targetNode = currentNodes.find((x) => x.id === targetId);
-          addRow('i' + (ii++), 'intra-call', rowIntraText(targetName), targetNode?.bodyRange || null);
-          if (targetId) rowMeta.set(n.id + '/i' + (ii - 1), { parentId: targetId, range: targetNode?.bodyRange });
+          const rowId = addRow(it.idSuffix, 'intra-call', rowIntraText(it.targetName),
+            targetNode?.bodyRange || null, it.hideKey);
+          if (targetId) rowMeta.set(rowId, { parentId: targetId, range: targetNode?.bodyRange });
         }
       }
+
       // INTER-FILE CALLS (externals)
-      if (externals.length > 0) {
-        addSection('inter', 'calls outside this file');
-        const order = { 'self': 1, 'self-field': 2, 'this': 3, 'this-field': 4, 'type': 5, 'variable': 6, 'free': 7, 'unknown': 8 };
-        const sorted = externals.slice().sort((a, b) =>
-          (order[a.receiverKind] || 99) - (order[b.receiverKind] || 99));
-        let xi = 0;
-        for (const g of sorted) {
-          for (const c of g.calls) {
-            addRow('x' + (xi++), 'inter-call', rowInterText(g, c), c.range);
+      const order = { 'self': 1, 'self-field': 2, 'this': 3, 'this-field': 4, 'type': 5, 'variable': 6, 'free': 7, 'unknown': 8 };
+      const sortedExt = externals.slice().sort((a, b) =>
+        (order[a.receiverKind] || 99) - (order[b.receiverKind] || 99));
+      const visibleInter = [];
+      const hiddenInter = [];
+      let interIdx = 0;
+      for (const g of sortedExt) {
+        for (const c of g.calls) {
+          const hideKey = 'inter:' + (g.receiver || '') + '::' + c.name;
+          const item = { idSuffix: 'x' + (interIdx++), group: g, call: c, hideKey };
+          (fileHiddenKeys.has(hideKey) ? hiddenInter : visibleInter).push(item);
+        }
+      }
+      if (visibleInter.length > 0) {
+        addSection('inter', 'calls outside this file', 'inter');
+        for (const it of visibleInter) {
+          addRow(it.idSuffix, 'inter-call', rowInterText(it.group, it.call), it.call.range, it.hideKey);
+        }
+      }
+
+      // HIDDEN CALLS — collapsible section, only shown if anything hidden.
+      if (hiddenIntra.length + hiddenInter.length > 0) {
+        const secId = addSection('hidden', '▸ hidden calls (' + (hiddenIntra.length + hiddenInter.length) + ')', 'hidden');
+        const expanded = expandedHiddenSections.has(secId);
+        if (expanded) {
+          // Update the section label to ▾ since it's open.
+          const idx = elements.findIndex((el) => el.data && el.data.id === secId);
+          if (idx >= 0) elements[idx].data.displayLabel = '▾ hidden calls (' + (hiddenIntra.length + hiddenInter.length) + ')';
+          for (const it of hiddenIntra) {
+            const targetId = idByName.get(it.targetName);
+            const targetNode = currentNodes.find((x) => x.id === targetId);
+            const rowId = addRow(it.idSuffix + '-h', 'intra-call', rowIntraText(it.targetName),
+              targetNode?.bodyRange || null, it.hideKey);
+            if (targetId) rowMeta.set(rowId, { parentId: targetId, range: targetNode?.bodyRange });
+          }
+          for (const it of hiddenInter) {
+            addRow(it.idSuffix + '-h', 'inter-call', rowInterText(it.group, it.call), it.call.range, it.hideKey);
           }
         }
       }
@@ -903,6 +1041,12 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 
     cy.elements().remove();
     cy.add(elements);
+
+    // Lock row and section nodes — they should never be draggable independent
+    // of their function parent. Cytoscape's node.lock() prevents drag while
+    // still allowing the position to be set programmatically (which we need
+    // when re-stacking after a parent move).
+    cy.nodes('node[role = "row"], node[role = "section"]').lock();
 
     // Layout: dagre over the top-level (non-child) nodes. Cytoscape handles
     // compound layout by sizing parents to fit children automatically — but
