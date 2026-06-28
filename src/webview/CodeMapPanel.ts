@@ -412,6 +412,8 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     elements: [],
     style: [
       // Parent compound (the function "table" itself).
+      // min-width / min-height are read from data() so dagre sees the table's
+      // true footprint and doesn't crash neighbouring functions on top of it.
       { selector: 'node[role = "table"]', style: {
           'shape': 'round-rectangle',
           'background-color': '#1c2128',
@@ -424,6 +426,9 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'text-valign': 'top', 'text-halign': 'center',
           'text-margin-y': 4,
           'padding': 4,
+          'min-width': 'data(minWidth)',
+          'min-height': 'data(minHeight)',
+          'compound-sizing-wrt-labels': 'include',
       } },
       // Section title row (params / returns / calls / externals).
       // text-halign: center positions the text *inside* the box's width;
@@ -613,7 +618,15 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     if (childIds && childIds.length > 0) {
       cy.batch(() => {
         const pPos = n.position();
-        let y = pPos.y - (childIds.length * (ROW_HEIGHT + 1)) / 2 + HEADER_HEIGHT;
+        // Sum the actual row/section heights so we start from the right Y.
+        let stackHeight = 0;
+        for (const cid of childIds) {
+          const ch = cy.getElementById(cid);
+          if (!ch || !ch.length) continue;
+          stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
+        }
+        // Start half-stack above the parent centre, plus header band on top.
+        let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
         for (const cid of childIds) {
           const child = cy.getElementById(cid);
           if (!child || !child.length) continue;
@@ -907,14 +920,19 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       for (const t of intraCalls) { if (!intraSeen.has(t)) { intraSeen.add(t); intraDedup.push(t); } }
       const externals = n.externals || [];
 
-      // Parent table node — no width/height set; we compute height ourselves
-      // and set width via a fixed value. dagre will lay out parents only.
+      // Parent table node. We push a placeholder now and patch its min-height
+      // after we know how many rows the function ends up with — dagre uses
+      // min-height to size its grid, so getting this right is what keeps
+      // tall tables from stacking on top of each other.
       const header = (n.label || '') + (retType ? '' : '') + (n.loc ? '  ' + n.loc + ' LOC' : '');
+      const parentElementIndex = elements.length;
       elements.push({
         data: {
           id: n.id, role: 'table',
           displayLabel: header,
           kind: n.kind,
+          minWidth: NODE_WIDTH,
+          minHeight: HEADER_HEIGHT + 20,  // placeholder; patched below
         },
       });
 
@@ -1028,6 +1046,16 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       }
 
       childIdsByParent.set(n.id, childIds);
+      // Patch the parent's minHeight now that we know how many rows it has.
+      // Each section is SECTION_TITLE_HEIGHT (16px); each non-section row is
+      // ROW_HEIGHT (16px). 1px gap between rows. Plus the function header
+      // band (HEADER_HEIGHT ~22) on top and some bottom padding.
+      let totalHeight = HEADER_HEIGHT + 8;
+      for (const cid of childIds) {
+        const isSection = cid.indexOf('/sec-') !== -1;
+        totalHeight += (isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
+      }
+      elements[parentElementIndex].data.minHeight = totalHeight;
     }
 
     let eid = 0;
@@ -1049,7 +1077,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     // we want children stacked vertically, which dagre doesn't do natively
     // for children. We do that ourselves: after dagre, walk each parent and
     // place its children in a column below the parent's header.
-    cy.layout({ name: 'dagre', rankDir: 'LR', nodeSep: 30, rankSep: 100,
+    // LR layout: rankSep = horizontal column distance, nodeSep = vertical
+    // distance between nodes in the same column. Generous nodeSep because
+    // table heights vary wildly (a 3-row vs 30-row function are both common).
+    cy.layout({ name: 'dagre', rankDir: 'LR', nodeSep: 60, rankSep: 160,
                 ranker: 'longest-path' }).run();
 
     cy.batch(() => {
@@ -1058,7 +1089,15 @@ function buildShellHtml(cspSource: string, nonce: string): string {
         if (!parent || !parent.length) continue;
         const pPos = parent.position();
         // Place children starting just under the header, stacked downward.
-        let y = pPos.y - (childIds.length * (ROW_HEIGHT + 1)) / 2 + HEADER_HEIGHT;
+        // Sum the actual row/section heights so we start from the right Y.
+        let stackHeight = 0;
+        for (const cid of childIds) {
+          const ch = cy.getElementById(cid);
+          if (!ch || !ch.length) continue;
+          stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
+        }
+        // Start half-stack above the parent centre, plus header band on top.
+        let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
         for (const cid of childIds) {
           const child = cy.getElementById(cid);
           if (!child || !child.length) continue;
@@ -1085,7 +1124,15 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           const parent = cy.getElementById(parentId);
           if (!parent || !parent.length) continue;
           const pPos = parent.position();
-          let y = pPos.y - (childIds.length * (ROW_HEIGHT + 1)) / 2 + HEADER_HEIGHT;
+          // Sum the actual row/section heights so we start from the right Y.
+        let stackHeight = 0;
+        for (const cid of childIds) {
+          const ch = cy.getElementById(cid);
+          if (!ch || !ch.length) continue;
+          stackHeight += (ch.data('role') === 'section' ? SECTION_TITLE_HEIGHT : ROW_HEIGHT) + 1;
+        }
+        // Start half-stack above the parent centre, plus header band on top.
+        let y = pPos.y - stackHeight / 2 + HEADER_HEIGHT / 2;
           for (const cid of childIds) {
             const child = cy.getElementById(cid);
             if (!child || !child.length) continue;
