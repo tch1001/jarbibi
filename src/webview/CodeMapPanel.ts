@@ -446,16 +446,27 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'background-color': '#1c2128',
           'background-opacity': 1,
           'border-color': '#484f58', 'border-width': 1,
+          // No parent label — the function name lives in a 'header' child row
+          // so it visibly sits INSIDE the box (text-valign:top on a compound
+          // ends up rendering above the children's union, partly outside).
+          'label': '',
+          'padding': 4,
+          'min-width': 'data(minWidth)',
+          'min-height': 'data(minHeight)',
+          'compound-sizing-wrt-labels': 'exclude',
+      } },
+      // Header row at the top of each table (function name + LOC).
+      { selector: 'node[role = "header"]', style: {
+          'shape': 'rectangle',
+          'background-color': '#21262d',
+          'border-width': 0,
           'label': 'data(displayLabel)',
           'color': '#e6edf3',
           'font-size': 12, 'font-weight': 'bold',
           'font-family': 'ui-monospace, monospace',
-          'text-valign': 'top', 'text-halign': 'center',
-          'text-margin-y': 4,
-          'padding': 4,
-          'min-width': 'data(minWidth)',
-          'min-height': 'data(minHeight)',
-          'compound-sizing-wrt-labels': 'include',
+          'text-valign': 'center', 'text-halign': 'center',
+          'width': NODE_WIDTH - 6,
+          'height': HEADER_HEIGHT,
       } },
       // Section title row (params / returns / calls / externals).
       // text-halign: center positions the text *inside* the box's width;
@@ -509,7 +520,9 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       } },
       // Cursor = strong orange.
       // Selected (multi-select) — gold border, distinct from hover/cursor.
-      { selector: 'node:selected', style: {
+      // Selection ring only on actual data nodes (tables + types), never on
+      // decorative rows/sections/header.
+      { selector: 'node[role = "table"]:selected, node[role = "type"]:selected', style: {
           'border-color': '#d29922', 'border-width': 3,
       } },
       { selector: 'node.hl-cursor', style: {
@@ -663,33 +676,51 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   cy.on('tap', 'node', (e) => {
     const n = e.target;
     const role = n.data('role');
-    const isShift = !!(e.originalEvent && e.originalEvent.shiftKey);
+    const oe = e.originalEvent;
+    // cmd (mac) / ctrl (win+linux) / shift all extend a multi-selection.
+    const isMulti = !!(oe && (oe.metaKey || oe.ctrlKey || oe.shiftKey));
 
-    // SHIFT+click on a function/type → toggle selection, no reveal.
-    if (isShift && (role === 'table' || role === 'type')) {
-      if (n.selected()) n.unselect();
-      else n.select();
+    if (role === 'header' || role === 'row') {
+      // Treat as a click on the parent.
+      const parent = n.parent().first();
+      if (!parent || !parent.length) return;
+      if (isMulti) {
+        if (parent.selected()) parent.unselect();
+        else parent.select();
+        return;
+      }
+      if (role === 'row') {
+        const meta = rowMeta.get(n.id());
+        const navId = meta?.parentId || parent.id();
+        vscode.postMessage({
+          kind: 'reveal', nodeId: navId, rangeOverride: meta?.range,
+        });
+        if (navId) showDetailFor(navId);
+        return;
+      }
+      // header tap on the parent without multi: reveal parent function.
+      cy.nodes(':selected').unselect();
+      vscode.postMessage({ kind: 'reveal', nodeId: parent.id() });
+      showDetailFor(parent.id());
       return;
     }
 
     if (role === 'section') {
+      // The only non-decorative section is "hidden calls" — clicking it
+      // expands/collapses. Use preserve so the viewport doesn't move.
       if (n.data('sectionKind') === 'hidden') {
         if (expandedHiddenSections.has(n.id())) expandedHiddenSections.delete(n.id());
         else expandedHiddenSections.add(n.id());
-        rebuildAll();
+        rebuildAll('preserve');
       }
       return;
     }
-    if (role === 'row') {
-      const meta = rowMeta.get(n.id());
-      const parentId = meta?.parentId || n.parent().first()?.id();
-      vscode.postMessage({
-        kind: 'reveal', nodeId: parentId, rangeOverride: meta?.range,
-      });
-      if (parentId) showDetailFor(parentId);
-      return;
-    }
     if (role === 'table' || role === 'type') {
+      if (isMulti) {
+        if (n.selected()) n.unselect();
+        else n.select();
+        return;
+      }
       // Plain click on a function: clear selection first so the click
       // doesn't accidentally retain a stale multi-selection from earlier.
       cy.nodes(':selected').unselect();
@@ -786,16 +817,16 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     cy.batch(() => {
       const pPos = parent.position();
       const parentH = parent.data('minHeight') || 100;
-      // The label band sits at the top of the parent. Children start
-      // immediately below it. Parent's TOP edge is at pPos.y - parentH/2.
-      // Then: COMPOUND_PADDING + HEADER_HEIGHT down brings us to the first
-      // child's TOP. We position children by their centre (Cytoscape default).
-      let y = pPos.y - parentH / 2 + COMPOUND_PADDING + HEADER_HEIGHT;
+      // Children stack from the parent's top edge inward. Parent's TOP edge
+      // is at pPos.y - parentH/2. First child centre = top + padding + h/2.
+      let y = pPos.y - parentH / 2 + COMPOUND_PADDING;
       for (const cid of childIds) {
         const child = cy.getElementById(cid);
         if (!child || !child.length) continue;
-        const isSection = child.data('role') === 'section';
-        const h = isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT;
+        const role = child.data('role');
+        const h = role === 'header' ? HEADER_HEIGHT
+                : role === 'section' ? SECTION_TITLE_HEIGHT
+                : ROW_HEIGHT;
         child.position({ x: pPos.x, y: y + h / 2 });
         y += h + ROW_GAP;
       }
@@ -832,12 +863,12 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   // (including shift+click for multi-select) still reach Cytoscape.
   let manualDrag = null;
   const MANUAL_DRAG_THRESHOLD = 4;
-  function hitTestRowOrSection(clientX, clientY) {
+  function hitTestChildChrome(clientX, clientY) {
     const cRect = container.getBoundingClientRect();
     const x = clientX - cRect.left;
     const y = clientY - cRect.top;
     let hit = null;
-    cy.nodes('node[role = "row"], node[role = "section"]').forEach((n) => {
+    cy.nodes('node[role = "row"], node[role = "section"], node[role = "header"]').forEach((n) => {
       if (hit) return;
       const bb = n.renderedBoundingBox({ includeOverlays: false });
       if (x >= bb.x1 && x <= bb.x2 && y >= bb.y1 && y <= bb.y2) {
@@ -849,10 +880,22 @@ function buildShellHtml(cspSource: string, nonce: string): string {
   container.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     if (manualDrag) return;
-    const hit = hitTestRowOrSection(e.clientX, e.clientY);
+    const hit = hitTestChildChrome(e.clientX, e.clientY);
     if (!hit) return;
     const parent = hit.parent().first();
     if (!parent || !parent.length) return;
+    // If the parent is part of a multi-selection, drag the whole group.
+    const sel = cy.nodes(':selected');
+    let groupStart = null;
+    if (sel.length > 1 && sel.contains(parent)) {
+      groupStart = new Map();
+      sel.forEach((s) => {
+        const r = s.data('role');
+        if (r === 'table' || r === 'type') {
+          groupStart.set(s.id(), { x: s.position('x'), y: s.position('y') });
+        }
+      });
+    }
     manualDrag = {
       parent,
       parentId: parent.id(),
@@ -860,6 +903,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       startPos: { x: parent.position('x'), y: parent.position('y') },
       moved: false,
       zoom: cy.zoom(),
+      groupStart,
     };
   }, true);
   window.addEventListener('mousemove', (e) => {
@@ -871,20 +915,39 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       if (pix < MANUAL_DRAG_THRESHOLD) return;
       manualDrag.moved = true;
     }
-    // Past threshold — actively dragging. Block Cytoscape from also
-    // panning / box-selecting on the same gesture.
     e.preventDefault();
-    manualDrag.parent.position({
-      x: manualDrag.startPos.x + dx,
-      y: manualDrag.startPos.y + dy,
+    cy.batch(() => {
+      if (manualDrag.groupStart) {
+        manualDrag.groupStart.forEach((p, id) => {
+          const node = cy.getElementById(id);
+          if (node && node.length) node.position({ x: p.x + dx, y: p.y + dy });
+        });
+      } else {
+        manualDrag.parent.position({
+          x: manualDrag.startPos.x + dx,
+          y: manualDrag.startPos.y + dy,
+        });
+      }
     });
-    restackParentChildren(manualDrag.parentId);
+    if (manualDrag.groupStart) {
+      manualDrag.groupStart.forEach((_, id) => restackParentChildren(id));
+    } else {
+      restackParentChildren(manualDrag.parentId);
+    }
   }, true);
   window.addEventListener('mouseup', () => {
     if (!manualDrag) return;
     const md = manualDrag;
     manualDrag = null;
-    if (md.moved) {
+    if (!md.moved) return;
+    if (md.groupStart) {
+      md.groupStart.forEach((_, id) => {
+        const node = cy.getElementById(id);
+        if (node && node.length) {
+          vscode.postMessage({ kind: 'savePosition', nodeId: id, position: node.position() });
+        }
+      });
+    } else {
       vscode.postMessage({
         kind: 'savePosition',
         nodeId: md.parentId,
@@ -1198,15 +1261,12 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       const externals = n.externals || [];
 
       // Parent table node. We push a placeholder now and patch its min-height
-      // after we know how many rows the function ends up with — dagre uses
-      // min-height to size its grid, so getting this right is what keeps
-      // tall tables from stacking on top of each other.
-      const header = (n.label || '') + (retType ? '' : '') + (n.loc ? '  ' + n.loc + ' LOC' : '');
+      // after we know how many rows the function ends up with.
+      const headerText = (n.label || '') + (n.loc ? '  ' + n.loc + ' LOC' : '');
       const parentElementIndex = elements.length;
       elements.push({
         data: {
           id: n.id, role: 'table',
-          displayLabel: header,
           kind: n.kind,
           minWidth: NODE_WIDTH,
           minHeight: HEADER_HEIGHT + 20,  // placeholder; patched below
@@ -1214,6 +1274,15 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       });
 
       const childIds = [];
+      // Header child row — function name + LOC, drawn INSIDE the box.
+      const headerId = n.id + '/hdr';
+      elements.push({
+        data: {
+          id: headerId, parent: n.id, role: 'header',
+          displayLabel: headerText,
+        },
+      });
+      childIds.push(headerId);
       // Per-row record kept ALONGSIDE the element so we can re-stack after
       // hide toggles without rebuilding the whole graph.
       // { rowId, secId, kind: 'section'|'row', rowKind, label, range, hideKey }
@@ -1335,12 +1404,19 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       // placed the neighbour too close, causing overlap.
       let totalChildHeight = 0;
       for (const cid of childIds) {
+        const isHeader = cid.endsWith('/hdr');
         const isSection = cid.indexOf('/sec-') !== -1;
-        totalChildHeight += (isSection ? SECTION_TITLE_HEIGHT : ROW_HEIGHT);
+        totalChildHeight += isHeader ? HEADER_HEIGHT
+                          : isSection ? SECTION_TITLE_HEIGHT
+                          : ROW_HEIGHT;
       }
       const gaps = Math.max(0, childIds.length - 1) * ROW_GAP;
+      // Symmetric padding top + bottom so the children's bbox centre matches
+      // the parent's centre. If they don't, Cytoscape's compound autosize
+      // shifts the parent every time we re-stack (visible as a small
+      // post-drag jump). Two paddings + total child height + gaps.
       elements[parentElementIndex].data.minHeight =
-        COMPOUND_PADDING + HEADER_HEIGHT + totalChildHeight + gaps + SAFETY_MARGIN;
+        2 * COMPOUND_PADDING + totalChildHeight + gaps;
     }
 
     let eid = 0;
@@ -1351,12 +1427,12 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     cy.elements().remove();
     cy.add(elements);
 
-    // Make rows + sections un-draggable on their own, but DON'T lock them —
-    // .lock() also makes the parent compound un-draggable in some Cytoscape
-    // builds because clicks pass through children first. .ungrabify() blocks
-    // pointer drag on the child while leaving the parent fully grabbable.
-    // Programmatic .position() still works on ungrabbed nodes.
-    cy.nodes('node[role = "row"], node[role = "section"]').ungrabify();
+    // Children (header / row / section) are decorative chrome inside the
+    // table — they must NOT be draggable on their own and must NOT participate
+    // in selection. ungrabify blocks drag while leaving programmatic
+    // .position() working; unselectify excludes them from :selected matches.
+    cy.nodes('node[role = "row"], node[role = "section"], node[role = "header"]')
+      .ungrabify().unselectify();
 
     // Toposort DAG layout: run dagre over ONLY parent compounds (tables +
     // types) and the call/has-method edges. cytoscape-dagre includes any
