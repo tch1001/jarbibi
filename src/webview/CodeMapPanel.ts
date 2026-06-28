@@ -1032,10 +1032,6 @@ function buildShellHtml(cspSource: string, nonce: string): string {
 
     let eid = 0;
     for (const e of msg.edges) {
-      // Skip 'calls' edges between functions — those are now represented as
-      // intra-call ROWS inside each function's table. Keep has-method edges so
-      // the type hierarchy is visible.
-      if (e.kind === 'calls') continue;
       elements.push({ data: { id: 'e' + (eid++), source: e.from, target: e.to, kind: e.kind } });
     }
 
