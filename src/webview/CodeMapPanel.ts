@@ -506,6 +506,10 @@ function buildShellHtml(cspSource: string, nonce: string): string {
           'border-color': '#58a6ff', 'border-width': 2,
       } },
       // Cursor = strong orange.
+      // Selected (multi-select) — gold border, distinct from hover/cursor.
+      { selector: 'node:selected', style: {
+          'border-color': '#d29922', 'border-width': 3,
+      } },
       { selector: 'node.hl-cursor', style: {
           'border-color': '#f0883e', 'border-width': 3,
       } },
@@ -532,6 +536,7 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     userPanningEnabled: false,
     userZoomingEnabled: false,
     boxSelectionEnabled: false,
+    selectionType: 'additive',  // so multiple nodes can be selected at once
   });
 
   // ─────────── input scheme (mirror call-graph view) ───────────
@@ -572,15 +577,20 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     if (rightPan && e.button === 2) { rightPan = null; document.body.classList.remove('panning'); }
   });
 
-  // ─────────── shift+L-drag → rubber-band multi-select (matches call-graph view) ───────────
+  // ─────────── L-drag on background → rubber-band multi-select ───────────
+  // No shift required (per user). Plain L-drag draws the selection rectangle.
+  // Shift+drag EXTENDS the existing selection; plain drag REPLACES it.
   let rubberBand = null;
   const RUBBER_BAND_THRESHOLD = 4;
   const selRectEl = document.getElementById('select-rect');
   cy.on('tapstart', (e) => {
     if (e.target !== cy) return;
     if (e.originalEvent && e.originalEvent.button !== 0) return;
-    if (!e.originalEvent || !e.originalEvent.shiftKey) return;
-    rubberBand = { startX: e.originalEvent.clientX, startY: e.originalEvent.clientY, moved: false };
+    rubberBand = {
+      startX: e.originalEvent.clientX, startY: e.originalEvent.clientY,
+      moved: false,
+      isShift: !!(e.originalEvent && e.originalEvent.shiftKey),
+    };
   });
   window.addEventListener('mousemove', (e) => {
     if (!rubberBand) return;
@@ -600,16 +610,20 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     if (!rubberBand) return;
     selRectEl.style.display = 'none';
     if (rubberBand.moved) {
+      // Plain drag replaces the selection; shift+drag adds to it.
+      if (!rubberBand.isShift) cy.nodes(':selected').unselect();
       const cRect = container.getBoundingClientRect();
       const x1 = Math.min(rubberBand.startX, e.clientX) - cRect.left;
       const y1 = Math.min(rubberBand.startY, e.clientY) - cRect.top;
       const x2 = Math.max(rubberBand.startX, e.clientX) - cRect.left;
       const y2 = Math.max(rubberBand.startY, e.clientY) - cRect.top;
-      // Only select parent compounds (tables + types), not their child rows.
       cy.nodes('node[role = "table"], node[role = "type"]').forEach((node) => {
         const rp = node.renderedPosition();
         if (rp.x >= x1 && rp.x <= x2 && rp.y >= y1 && rp.y <= y2) node.select();
       });
+    } else {
+      // Plain click on background with no drag → clear selection.
+      if (!rubberBand.isShift) cy.nodes(':selected').unselect();
     }
     rubberBand = null;
   });
@@ -643,13 +657,20 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     });
   });
 
-  // ─────────── node click → reveal ───────────
+  // ─────────── node click → reveal OR multi-select ───────────
   cy.on('tap', 'node', (e) => {
     const n = e.target;
     const role = n.data('role');
+    const isShift = !!(e.originalEvent && e.originalEvent.shiftKey);
+
+    // SHIFT+click on a function/type → toggle selection, no reveal.
+    if (isShift && (role === 'table' || role === 'type')) {
+      if (n.selected()) n.unselect();
+      else n.select();
+      return;
+    }
+
     if (role === 'section') {
-      // Only the "hidden" section is interactive — clicking toggles whether
-      // its rows are visible inside the parent's stack.
       if (n.data('sectionKind') === 'hidden') {
         if (expandedHiddenSections.has(n.id())) expandedHiddenSections.delete(n.id());
         else expandedHiddenSections.add(n.id());
@@ -661,14 +682,15 @@ function buildShellHtml(cspSource: string, nonce: string): string {
       const meta = rowMeta.get(n.id());
       const parentId = meta?.parentId || n.parent().first()?.id();
       vscode.postMessage({
-        kind: 'reveal',
-        nodeId: parentId,
-        rangeOverride: meta?.range,
+        kind: 'reveal', nodeId: parentId, rangeOverride: meta?.range,
       });
       if (parentId) showDetailFor(parentId);
       return;
     }
     if (role === 'table' || role === 'type') {
+      // Plain click on a function: clear selection first so the click
+      // doesn't accidentally retain a stale multi-selection from earlier.
+      cy.nodes(':selected').unselect();
       vscode.postMessage({ kind: 'reveal', nodeId: n.id() });
       showDetailFor(n.id());
     }
@@ -1257,21 +1279,70 @@ function buildShellHtml(cspSource: string, nonce: string): string {
     // toposorted DAG the user wants. Children are positioned manually below.
     // - 'network-simplex' ranker produces tighter columns than longest-path
     //   when the call graph has good signal (most workspaces do).
-    const topLevel = cy.nodes('node[role = "table"], node[role = "type"]')
-      .union(cy.edges('edge[kind = "calls"], edge[kind = "has-method"]'));
-    cy.layout({
-      name: 'dagre', rankDir: 'LR',
-      // nodeSep = vertical breathing room between tables in the same column
-      // (LR mode). With accurate minHeight, 20px is comfortable.
-      // rankSep = horizontal column distance — must clear the table width
-      // (NODE_WIDTH=280) plus arrow length.
-      nodeSep: 20, rankSep: 120,
-      ranker: 'network-simplex',
-      eles: topLevel,
-    }).run();
+    // Two-zone layout:
+    //   1. Connected zone: any table/type that has an in-file call edge
+    //      (incoming or outgoing) gets dagre LR — toposorted DAG.
+    //   2. Isolated zone: tables with no call edges to any other in-file
+    //      function. dagre would otherwise stack them in column 0, which
+    //      gives a useless vertical wall. We grid-arrange them BELOW the
+    //      dagre output so they're easy to scan but don't crowd the DAG.
+    const allParents = cy.nodes('node[role = "table"], node[role = "type"]');
+    const callEdges = cy.edges('edge[kind = "calls"], edge[kind = "has-method"]');
+    const connectedIds = new Set();
+    callEdges.forEach((e) => {
+      connectedIds.add(e.data('source'));
+      connectedIds.add(e.data('target'));
+    });
+    const connected = allParents.filter((n) => connectedIds.has(n.id()));
+    const isolated  = allParents.filter((n) => !connectedIds.has(n.id()));
 
-    // Stack children under each parent (initial layout).
-    for (const parentId of childIdsByParent.keys()) restackParentChildren(parentId);
+    if (connected.length > 0) {
+      cy.layout({
+        name: 'dagre', rankDir: 'LR',
+        nodeSep: 20, rankSep: 120,
+        ranker: 'network-simplex',
+        eles: connected.union(callEdges),
+      }).run();
+    }
+
+    // Stack the connected zone's children first so we can measure its bbox.
+    for (const parentId of childIdsByParent.keys()) {
+      if (connectedIds.has(parentId)) restackParentChildren(parentId);
+    }
+
+    if (isolated.length > 0) {
+      // Compute the connected zone's bbox so we can place isolated nodes
+      // BELOW it without overlap.
+      let bottomY = 0, leftX = 0;
+      if (connected.length > 0) {
+        const bb = connected.boundingBox({ includeOverlays: false });
+        bottomY = bb.y2 + 80;  // gap below
+        leftX = bb.x1;
+      } else {
+        // Empty connected zone: anchor isolated grid at origin.
+        bottomY = 0;
+        leftX = 0;
+      }
+      // Grid layout: NODE_WIDTH-wide columns, table-height-aware rows.
+      // Pick column count from container width so they wrap nicely.
+      const cyW = cy.width() || 1200;
+      const colW = NODE_WIDTH + 40;
+      const cols = Math.max(1, Math.floor((cyW - 40) / colW));
+      isolated.forEach((node, i) => {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        // Tall rows because tables vary; use the max minHeight as a safe pitch.
+        const rowH = (node.data('minHeight') || 120) + 30;
+        node.position({
+          x: leftX + col * colW + NODE_WIDTH / 2,
+          y: bottomY + row * rowH + rowH / 2,
+        });
+      });
+      // Now stack the isolated tables' children.
+      for (const parentId of childIdsByParent.keys()) {
+        if (!connectedIds.has(parentId)) restackParentChildren(parentId);
+      }
+    }
 
     // Apply saved positions (parents only), then re-stack their children so
     // they follow.
